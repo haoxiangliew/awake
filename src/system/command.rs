@@ -56,6 +56,14 @@ pub(crate) fn run(command: Command, stdin: Stdio) -> Result<String, CommandError
     run_within(command, stdin, TIMEOUT)
 }
 
+/// Runs `program` with `args` like [`run`]. Give `program` as an absolute path, so `sudo` and a
+/// changed `PATH` can't run another one.
+pub(crate) fn output(program: &str, args: &[&str]) -> Result<String, CommandError> {
+    let mut command = Command::new(program);
+    command.args(args);
+    run(command, Stdio::null())
+}
+
 /// Runs `command` like [`run`], but kills it after `timeout`. awake doesn't wait for the killed
 /// command, because a command stuck in the kernel can ignore SIGKILL until it returns.
 fn run_within(

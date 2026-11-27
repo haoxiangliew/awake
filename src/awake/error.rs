@@ -7,7 +7,7 @@ use thiserror::Error;
 use super::signals::SignalsError;
 use crate::power::{Percent, PowerError};
 use crate::sleep::linux::{self, InhibitError};
-use crate::sleep::macos::{PmsetError, RESTORE_HINT};
+use crate::sleep::macos::{LidError, PmsetError, RESTORE_HINT};
 use crate::sleep::{ReleaseError, SleepError};
 
 #[derive(Debug, Error)]
@@ -47,6 +47,9 @@ pub(crate) enum Error {
 
     #[error("can't check that sleep is still disabled")]
     Check(#[source] SleepError),
+
+    #[error("can't watch the lid")]
+    Lid(#[source] LidError),
 
     /// Nothing would re-enable sleep if awake were killed, so awake stops.
     #[error(transparent)]
@@ -99,6 +102,7 @@ impl Error {
             | Self::Disable(_)
             | Self::Lost(_)
             | Self::Check(_)
+            | Self::Lid(_)
             | Self::GuardExited(_)
             | Self::Release(_) => None,
         }

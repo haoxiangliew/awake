@@ -6,7 +6,7 @@ pub(crate) mod macos;
 use thiserror::Error;
 
 use self::linux::{InhibitError, Inhibitor, Pending};
-use self::macos::{PmsetError, SleepDisabled};
+use self::macos::{Lid, LidError, PmsetError, SleepDisabled};
 use crate::system::Platform;
 
 #[derive(Debug, Error)]
@@ -37,6 +37,15 @@ pub(crate) enum ReleaseError {
 
     #[error(transparent)]
     Inhibit(linux::ReleaseError),
+}
+
+/// Finds the lid on a Mac, where awake turns the display off while it is closed. This takes a
+/// moment, so awake does it before its last check for a stop.
+pub(crate) fn find_lid(platform: Platform) -> Result<Option<Lid>, LidError> {
+    match platform {
+        Platform::MacOs => Lid::find(),
+        Platform::Linux => Ok(None),
+    }
 }
 
 /// Starts blocking sleep. macOS blocks it at once. On Linux, logind answers later.

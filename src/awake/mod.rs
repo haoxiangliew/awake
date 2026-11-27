@@ -14,12 +14,16 @@ pub(crate) use self::error::Error;
 use self::signals::{StopSignals, Wake};
 use crate::cli::Awake;
 use crate::power::{self, Heat, Percent, PowerStatus, Source};
+use crate::sleep::macos::Lid;
 use crate::sleep::{self, Blocking, SleepBlock, macos};
 use crate::system::Platform;
 use crate::{report, report_error};
 
 /// How often to check the battery, the heat and the block.
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How often to look at the lid on a Mac, so the display turns off soon after it closes.
+const LID_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Why awake stopped without an error.
 #[derive(Debug)]
@@ -123,6 +127,11 @@ impl Watch<'_> {
         Ok((status, heat_stop(heat)?))
     }
 
+    fn time_is_up(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| deadline <= Instant::now())
+    }
+
     /// Waits until `ready` is readable, which returns `None`, or for a stop. Every
     /// [`CHECK_INTERVAL`], runs `check`, which can stop awake too.
     fn until_ready(
@@ -131,7 +140,7 @@ impl Watch<'_> {
         mut check: impl FnMut() -> Result<Option<Stop>, Error>,
     ) -> Result<Option<Stop>, Error> {
         loop {
-            let Some(timeout) = next_wait(self.deadline) else {
+            let Some(timeout) = next_wait(self.deadline, CHECK_INTERVAL) else {
                 return Ok(Some(Stop::TimeUp));
             };
             match self.signals.wait(Some(ready), timeout)? {
@@ -139,7 +148,7 @@ impl Watch<'_> {
                 Wake::Ready => return Ok(None),
                 Wake::Timeout => {}
             }
-            if next_wait(self.deadline).is_none() {
+            if self.time_is_up() {
                 return Ok(Some(Stop::TimeUp));
             }
             if let Some(stop) = check()? {
@@ -148,19 +157,20 @@ impl Watch<'_> {
         }
     }
 
-    /// Waits for a stop. Every [`CHECK_INTERVAL`], runs `check`, which can stop awake too.
+    /// Waits for a stop. Every `interval`, runs `check`, which can stop awake too.
     fn until_stop(
         &self,
+        interval: Duration,
         mut check: impl FnMut() -> Result<Option<Stop>, Error>,
     ) -> Result<Stop, Error> {
         loop {
-            let Some(timeout) = next_wait(self.deadline) else {
+            let Some(timeout) = next_wait(self.deadline, interval) else {
                 return Ok(Stop::TimeUp);
             };
             if self.signals.wait(None, timeout)? == Wake::Signal {
                 return Ok(Stop::Signal);
             }
-            if next_wait(self.deadline).is_none() {
+            if self.time_is_up() {
                 return Ok(Stop::TimeUp);
             }
             if let Some(stop) = check()? {
@@ -196,6 +206,7 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
         return Err(Error::BatteryLow { charge, min });
     }
 
+    let lid = sleep::find_lid(platform).map_err(Error::Lid)?;
     let mut block = match block_sleep(&watch)? {
         Start::Blocked(block) => block,
         Start::Stopped(stop) => {
@@ -206,7 +217,7 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     if block.was_disabled() {
         report("sleep was already disabled. awake re-enables it when it stops");
     }
-    let stopped = keep_awake(&watch, &mut block);
+    let stopped = keep_awake(&watch, &mut block, lid);
     let released = block.released();
     // Unblock sleep before anything else, even if waiting failed.
     if let Err(err) = block.release() {
@@ -273,7 +284,7 @@ fn current_platform() -> Result<Platform, Error> {
 /// Blocks sleep. On Linux, waits for logind's answer, unless a stop comes first.
 fn block_sleep(watch: &Watch<'_>) -> Result<Start, Error> {
     // Stop before touching sleep settings if a stop came during setup.
-    if next_wait(watch.deadline).is_none() {
+    if watch.time_is_up() {
         return Ok(Start::Stopped(Stop::TimeUp));
     }
     if watch.signals.wait(None, Duration::ZERO)? == Wake::Signal {
@@ -292,14 +303,14 @@ fn block_sleep(watch: &Watch<'_>) -> Result<Start, Error> {
 
 /// Reports the start and waits. Logind may take a while to grant the lock, so this reads the
 /// power status again first.
-fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock) -> Result<Stop, Error> {
+fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Result<Stop, Error> {
     let (status, low) = watch.power()?;
     if let Some(stop) = low {
         return Ok(stop);
     }
     report(start_message(watch.args, status, watch.heat));
     report(describe_power(status));
-    watch_block(watch, block, status.source)
+    watch_block(watch, block, lid, status.source)
 }
 
 fn start_message(args: &Awake, status: PowerStatus, heat: bool) -> String {
@@ -320,13 +331,30 @@ fn start_message(args: &Awake, status: PowerStatus, heat: bool) -> String {
 }
 
 /// Waits for a stop. Every [`CHECK_INTERVAL`], also checks that sleep is still blocked, and
-/// reports power source changes.
+/// reports power source changes. On a Mac with a lid, every [`LID_INTERVAL`], turns the display
+/// off if the lid is closed.
 fn watch_block(
     watch: &Watch<'_>,
     block: &mut SleepBlock,
+    mut lid: Option<Lid>,
     mut source: Source,
 ) -> Result<Stop, Error> {
-    watch.until_stop(|| {
+    let interval = if lid.is_some() {
+        LID_INTERVAL
+    } else {
+        CHECK_INTERVAL
+    };
+    let mut checked = Instant::now();
+    watch.until_stop(interval, || {
+        if let Some(lid) = &mut lid
+            && lid.watch().map_err(Error::Lid)?
+        {
+            report("the lid is closed, so awake turned the display off");
+        }
+        if checked.elapsed() < CHECK_INTERVAL {
+            return Ok(None);
+        }
+        checked = Instant::now();
         block.check().map_err(Error::check)?;
         let (status, stop) = watch.power()?;
         if stop.is_none() && status.source != source {
@@ -337,13 +365,14 @@ fn watch_block(
     })
 }
 
-/// How long to wait before the next check, or `None` once the deadline has passed.
-fn next_wait(deadline: Option<Instant>) -> Option<Duration> {
+/// How long to wait before the next check, at most `interval`. `None` once the deadline has
+/// passed.
+fn next_wait(deadline: Option<Instant>, interval: Duration) -> Option<Duration> {
     let Some(deadline) = deadline else {
-        return Some(CHECK_INTERVAL);
+        return Some(interval);
     };
     let left = deadline.saturating_duration_since(Instant::now());
-    (!left.is_zero()).then(|| left.min(CHECK_INTERVAL))
+    (!left.is_zero()).then(|| left.min(interval))
 }
 
 fn power_change(status: PowerStatus, args: &Awake) -> String {

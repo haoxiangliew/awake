@@ -1,14 +1,11 @@
 //! The macOS power status, from `pmset -g batt`, and heat, from `powermetrics`.
 
-use std::process::{Command, Stdio};
-
 use thiserror::Error;
 
 use super::{Heat, InvalidPercent, Percent, PowerStatus, Source};
 use crate::system::command::{self, CommandError};
 use crate::system::pmset;
 
-/// An absolute path, so `sudo` and a changed `PATH` can't run another `powermetrics`.
 const POWERMETRICS: &str = "/usr/bin/powermetrics";
 const PRESSURE: &str = "Current pressure level:";
 
@@ -52,14 +49,13 @@ pub(crate) enum HeatError {
 }
 
 pub(crate) fn power_status() -> Result<PowerStatus, BatteryError> {
-    parse_battery(&pmset::query(BATTERY)?).map_err(BatteryError::Parse)
+    parse_battery(&pmset::run(BATTERY)?).map_err(BatteryError::Parse)
 }
 
 /// Reads the thermal pressure with `powermetrics`, which needs root.
 pub(crate) fn heat() -> Result<Heat, HeatError> {
-    let mut powermetrics = Command::new(POWERMETRICS);
-    powermetrics.args(["--samplers", "thermal", "-n", "1", "-i", "100"]);
-    parse_heat(&command::run(powermetrics, Stdio::null())?)
+    let args = ["--samplers", "thermal", "-n", "1", "-i", "100"];
+    parse_heat(&command::output(POWERMETRICS, &args)?)
 }
 
 /// Finds the level in `Current pressure level: Nominal`. macOS slows the computer from `Heavy` on.

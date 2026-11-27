@@ -5,6 +5,7 @@
 //! turns it on, then back off once awake exits, even by SIGKILL. Changing it needs root.
 
 mod guard;
+mod lid;
 mod lock;
 
 use std::io;
@@ -15,6 +16,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use self::guard::{Guard, Switch};
+pub(crate) use self::lid::{Lid, LidError};
 use self::lock::{LOCK, RunLock};
 use crate::Chain;
 use crate::system::command::{CommandError, Stderr};
@@ -113,7 +115,7 @@ pub(crate) fn restore() -> Result<(), PmsetError> {
 }
 
 fn is_sleep_disabled() -> Result<bool, PmsetError> {
-    parse_sleep_disabled(&pmset::query(&[SETTINGS])?).map_err(PmsetError::Parse)
+    parse_sleep_disabled(&pmset::run(&[SETTINGS])?).map_err(PmsetError::Parse)
 }
 
 /// Checks that sleep is enabled. Call it while holding [`LOCK`], so another awake can't disable

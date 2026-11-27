@@ -79,6 +79,8 @@ Only one awake runs at a time. If awake is killed, a guard process re-enables sl
 killed too, run `sudo awake --restore`. awake re-enables sleep when it stops, even if sleep was
 disabled before it started.
 
+While the lid is closed and no external display is in use, awake turns the display off.
+
 ## Linux
 
 awake holds a systemd-logind lock that ends when it exits. A local session needs no root. Over SSH,
