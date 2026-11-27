@@ -1,0 +1,10 @@
+# direnv
+.direnv/
+.envrc.local
+.helix/
+
+# rust
+/target
+
+# nix
+/result

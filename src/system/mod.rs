@@ -1,0 +1,103 @@
+//! What differs between macOS and Linux, and the code both [`power`](crate::power) and
+//! [`sleep`](crate::sleep) use to talk to the system.
+//!
+//! | | macOS | Linux |
+//! | --- | --- | --- |
+//! | Power status | `pmset -g batt` | `/sys/class/power_supply` |
+//! | Heat | thermal pressure from `powermetrics` | `/sys/class/thermal` |
+//! | Sleep block | `pmset -a disablesleep 1` | logind inhibitor lock via `systemd-inhibit` |
+//! | Needs root | yes | no, in an active local session |
+//! | Ends on SIGKILL | yes, a guard process re-enables sleep | yes, the lock ends with awake |
+//!
+//! Both implementations compile on macOS and Linux, so their tests run on either system.
+
+pub(crate) mod command;
+pub(crate) mod pmset;
+
+use std::os::fd::AsFd;
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{geteuid, getpgrp};
+use rustix::termios::{LocalModes, tcgetattr, tcgetpgrp};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Platform {
+    MacOs,
+    Linux,
+}
+
+impl Platform {
+    pub(crate) fn current() -> Option<Self> {
+        if cfg!(target_os = "macos") {
+            Some(Self::MacOs)
+        } else if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else {
+            None
+        }
+    }
+
+    /// Whether awake has the permissions it needs to block sleep.
+    pub(crate) fn has_permissions(self) -> bool {
+        match self {
+            Self::MacOs => geteuid().is_root(),
+            Self::Linux => true,
+        }
+    }
+}
+
+/// Whether a short write to `file` would stall awake. A terminal with `stty tostop` suspends a
+/// background process that writes to it. A full pipe, or a terminal paused with Ctrl-S, blocks
+/// the write.
+pub(crate) fn write_stalls(file: impl AsFd) -> bool {
+    suspends(&file) || !writable(&file)
+}
+
+fn suspends(terminal: impl AsFd) -> bool {
+    // An error means it isn't a terminal.
+    tcgetattr(&terminal).is_ok_and(|modes| modes.local_modes.contains(LocalModes::TOSTOP))
+        && tcgetpgrp(&terminal).is_ok_and(|foreground| foreground != getpgrp())
+}
+
+fn writable(file: impl AsFd) -> bool {
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+    // Any event counts, because after an error or a hangup a write fails at once.
+    poll(&mut fds, Some(&now)).is_ok() && fds.iter().any(|fd| !fd.revents().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_to_a_file_never_stalls() -> anyhow::Result<()> {
+        assert!(!write_stalls(
+            std::fs::File::options().write(true).open("/dev/null")?
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_to_a_full_pipe_stalls() -> anyhow::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        let (mut reader, mut writer) = std::io::pipe()?;
+        assert!(!write_stalls(&writer));
+        // A writable pipe takes at least 512 bytes without blocking.
+        let chunk = [0; 512];
+        let mut written = 0_usize;
+        while writable(&writer) {
+            writer.write_all(&chunk)?;
+            written += chunk.len();
+            anyhow::ensure!(written < 64 << 20, "the pipe never filled");
+        }
+        assert!(write_stalls(&writer));
+        reader.read_exact(&mut vec![0; written])?;
+        assert!(!write_stalls(&writer));
+        Ok(())
+    }
+}

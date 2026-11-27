@@ -1,0 +1,89 @@
+[package]
+name = "awake"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0"
+description = "Keep a Mac or Linux computer awake, even with the lid closed, until Ctrl-C, a time limit or a low battery"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", default-features = false, features = [
+  "std",
+  "derive",
+  "help",
+  "usage",
+  "error-context",
+] }
+signal-hook = { version = "0.4", default-features = false }
+humantime = "2.4"
+rustix = { version = "1.1", default-features = false, features = [
+  "event",
+  "process",
+  "std",
+  "termios",
+] }
+thiserror = "2.0"
+
+[dev-dependencies]
+anyhow = "1.0"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unused = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+dead_code_pub_in_binary = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+redundant_lifetimes = "warn"
+unit_bindings = "warn"
+let_underscore_drop = "warn"
+unfulfilled_lint_expectations = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Suppress lints only with #[expect(lint, reason = "...")].
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# unfinished work and debug leftovers
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+# panics
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+exit = "deny"
+
+# lost errors and implicit behaviour
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+as_conversions = "warn"
+wildcard_enum_match_arm = "warn"
+mem_forget = "deny"
+
+# clones
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+
+# allocations and large stack usage
+str_to_string = "warn"
+large_include_file = "warn"
+needless_collect = "warn"
+or_fun_call = "warn"
+large_stack_frames = "warn"
+iter_with_drain = "warn"
