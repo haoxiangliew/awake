@@ -1,4 +1,5 @@
-//! The Linux power status, from `/sys/class/power_supply`, and heat, from `/sys/class/thermal`.
+//! The Linux power status, from `/sys/class/power_supply`, and heat, from `/sys/class/thermal`
+//! and the embedded controller's sensors in `/sys/class/hwmon`.
 //!
 //! Each supply is a directory with a `type`. A `Battery` has a `capacity` in percent and a
 //! `status`, and other types, such as `Mains` or `USB`, have `online`. Supplies with
@@ -6,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::iter;
 use std::num::ParseIntError;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,7 @@ use super::{Heat, InvalidPercent, Percent, PowerStatus, Source};
 
 const ROOT: &str = "/sys/class/power_supply";
 const THERMAL: &str = "/sys/class/thermal";
+const HWMON: &str = "/sys/class/hwmon";
 
 #[derive(Debug, Error)]
 pub(crate) enum SysfsError {
@@ -32,6 +35,9 @@ pub(crate) enum SysfsError {
 
     #[error("thermal zone {} reports no temperature", .0.display())]
     NoTemp(PathBuf),
+
+    #[error("embedded controller {} reports no temperature", .0.display())]
+    NoEcTemp(PathBuf),
 
     #[error("trip point {} reports no temperature", .0.display())]
     NoTripTemp(PathBuf),
@@ -164,20 +170,95 @@ fn read_online(dir: &Path) -> Result<Option<bool>, SysfsError> {
     }
 }
 
+/// Some computers, such as Framework laptops, have no thermal zone with a passive trip point,
+/// because their embedded controller slows them down. Its limits are in hwmon.
 pub(crate) fn heat() -> Result<Heat, SysfsError> {
-    heat_in(Path::new(THERMAL))
+    heat_in(Path::new(THERMAL), Path::new(HWMON))
 }
 
-fn heat_in(root: &Path) -> Result<Heat, SysfsError> {
-    let mut heat = Heat::Unknown;
-    for dir in entries(root)? {
-        match zone_heat(&dir)? {
+/// Reads `hwmon` only if no zone in `thermal` is hot.
+fn heat_in(thermal: &Path, hwmon: &Path) -> Result<Heat, SysfsError> {
+    let zones = iter::once_with(|| zones_heat(thermal));
+    hottest(zones.chain(iter::once_with(|| ec_heat(hwmon))))
+}
+
+fn zones_heat(root: &Path) -> Result<Heat, SysfsError> {
+    hottest(entries(root)?.iter().map(|dir| zone_heat(dir)))
+}
+
+fn ec_heat(root: &Path) -> Result<Heat, SysfsError> {
+    hottest(entries(root)?.iter().map(|dir| chip_heat(dir)))
+}
+
+fn hottest(heats: impl IntoIterator<Item = Result<Heat, SysfsError>>) -> Result<Heat, SysfsError> {
+    let mut hottest = Heat::Unknown;
+    for heat in heats {
+        match heat? {
             Heat::Hot => return Ok(Heat::Hot),
-            Heat::Normal => heat = Heat::Normal,
+            Heat::Normal => hottest = Heat::Normal,
             Heat::Unknown => {}
         }
     }
+    Ok(hottest)
+}
+
+fn heat_at(temp: i64, limit: i64) -> Heat {
+    if temp >= limit {
+        Heat::Hot
+    } else {
+        Heat::Normal
+    }
+}
+
+/// Unknown unless the hwmon chip at `dir` is a ChromeOS-style embedded controller. Other chips'
+/// thresholds may only raise an alarm.
+///
+/// The controller can't read a sensor without power, so this fails only if no sensor with a limit
+/// has a reading.
+fn chip_heat(dir: &Path) -> Result<Heat, SysfsError> {
+    if read(&dir.join("name"))?.as_deref() != Some("cros_ec") {
+        return Ok(Heat::Unknown);
+    }
+    let limits = sensor_limits(dir)?;
+    let heat = hottest(limits.iter().map(|(input, limit)| {
+        Ok(read_number::<i64>(input)?.map_or(Heat::Unknown, |temp| heat_at(temp, *limit)))
+    }))?;
+    if heat == Heat::Unknown && !limits.is_empty() {
+        return Err(SysfsError::NoEcTemp(dir.to_owned()));
+    }
     Ok(heat)
+}
+
+/// The `tempN_input` path and [`sensor_limit`] of each sensor that has a limit.
+fn sensor_limits(chip: &Path) -> Result<Vec<(PathBuf, i64)>, SysfsError> {
+    let mut limits = Vec::new();
+    for input in entries(chip)? {
+        let sensor = input
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_suffix("_input"))
+            .filter(|sensor| sensor.starts_with("temp"));
+        if let Some(sensor) = sensor
+            && let Some(limit) = sensor_limit(chip, sensor)?
+        {
+            limits.push((input, limit));
+        }
+    }
+    Ok(limits)
+}
+
+/// The temperature where the controller starts to slow the CPU down, in thousandths of a degree
+/// Celsius.
+///
+/// At `max`, the controller asks the system to slow the CPU down. At `crit`, it slows the CPU down
+/// itself. Some boards set only `crit`. An unset threshold reads as -273000.
+fn sensor_limit(chip: &Path, sensor: &str) -> Result<Option<i64>, SysfsError> {
+    for threshold in ["max", "crit"] {
+        let limit = read_number::<i64>(&chip.join(format!("{sensor}_{threshold}")))?;
+        if let Some(limit) = limit.filter(|&limit| limit > 0) {
+            return Ok(Some(limit));
+        }
+    }
+    Ok(None)
 }
 
 /// Compares the `temp` of the thermal zone at `dir` with its [`passive_limit`]. Unknown if `dir`
@@ -194,11 +275,7 @@ fn zone_heat(dir: &Path) -> Result<Heat, SysfsError> {
     };
     let temp =
         read_number::<i64>(&dir.join("temp"))?.ok_or_else(|| SysfsError::NoTemp(dir.to_owned()))?;
-    Ok(if temp >= limit {
-        Heat::Hot
-    } else {
-        Heat::Normal
-    })
+    Ok(heat_at(temp, limit))
 }
 
 /// The lowest `passive` trip point of `zone` that is a limit, in thousandths of a degree Celsius.
@@ -412,6 +489,8 @@ impl Supplies {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -647,7 +726,7 @@ mod tests {
         for (temp, heat) in [("60000", Heat::Normal), ("90000", Heat::Hot)] {
             let root = sysfs(&[("thermal_zone0", &zone(temp)), ("cooling_device0", &[])])?;
             fix_trips(&root)?;
-            assert_eq!(heat_in(root.path())?, heat, "{temp}");
+            assert_eq!(zones_heat(root.path())?, heat, "{temp}");
         }
         Ok(())
     }
@@ -664,7 +743,7 @@ mod tests {
                 ("trip_point_0_temp", "55000"),
             ],
         )])?;
-        assert_eq!(heat_in(root.path())?, Heat::Unknown);
+        assert_eq!(zones_heat(root.path())?, Heat::Unknown);
         Ok(())
     }
 
@@ -689,7 +768,7 @@ mod tests {
                 if fixed {
                     fix_trips(&root)?;
                 }
-                assert_eq!(heat_in(root.path())?, heat, "{temp}, fixed: {fixed}");
+                assert_eq!(zones_heat(root.path())?, heat, "{temp}, fixed: {fixed}");
             }
         }
         Ok(())
@@ -702,7 +781,7 @@ mod tests {
             &[("temp", "60000"), ("trip_point_0_type", "passive")],
         )])?;
         assert!(matches!(
-            heat_in(root.path()),
+            zones_heat(root.path()),
             Err(SysfsError::NoTripTemp(path)) if path.ends_with("trip_point_0_temp")
         ));
         Ok(())
@@ -719,7 +798,7 @@ mod tests {
         )])?;
         fix_trips(&root)?;
         assert!(matches!(
-            heat_in(root.path()),
+            zones_heat(root.path()),
             Err(SysfsError::NoTemp(zone)) if zone.ends_with("thermal_zone0")
         ));
         Ok(())
@@ -755,8 +834,169 @@ mod tests {
             ),
         ])?;
         fix_trips(&root)?;
-        assert_eq!(heat_in(root.path())?, Heat::Unknown);
-        assert_eq!(heat_in(&root.path().join("missing"))?, Heat::Unknown);
+        assert_eq!(zones_heat(root.path())?, Heat::Unknown);
+        assert_eq!(zones_heat(&root.path().join("missing"))?, Heat::Unknown);
+        Ok(())
+    }
+
+    fn cros_ec(cpu: &str) -> [(&str, &str); 7] {
+        [
+            ("name", "cros_ec"),
+            ("temp1_input", "40000"),
+            ("temp1_max", "70000"),
+            ("temp1_crit", "80000"),
+            ("temp2_input", cpu),
+            ("temp2_max", "108000"),
+            ("temp2_crit", "115000"),
+        ]
+    }
+
+    #[test]
+    fn heat_from_the_embedded_controller() -> anyhow::Result<()> {
+        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+            let root = sysfs(&[("hwmon0", &[("name", "ACAD")]), ("hwmon1", &cros_ec(cpu))])?;
+            assert_eq!(ec_heat(root.path())?, heat, "{cpu}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_max_the_embedded_controller_s_limit_is_crit() -> anyhow::Result<()> {
+        // A Hatch board sets no `max`.
+        for (temp, heat) in [("60000", Heat::Normal), ("75000", Heat::Hot)] {
+            let root = sysfs(&[(
+                "hwmon0",
+                &[
+                    ("name", "cros_ec"),
+                    ("temp1_input", temp),
+                    ("temp1_max", "-273000"),
+                    ("temp1_crit", "75000"),
+                    ("temp1_emergency", "80000"),
+                ],
+            )])?;
+            assert_eq!(ec_heat(root.path())?, heat, "{temp}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn heat_from_zones_and_the_embedded_controller() -> anyhow::Result<()> {
+        // A Framework laptop's zones have no passive trip point.
+        let zones = sysfs(&[(
+            "thermal_zone0",
+            &[
+                ("type", "acpitz"),
+                ("temp", "60000"),
+                ("trip_point_0_type", "critical"),
+                ("trip_point_0_temp", "170000"),
+            ],
+        )])?;
+        let missing = zones.path().join("missing");
+        assert_eq!(heat_in(zones.path(), &missing)?, Heat::Unknown);
+        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+            let hwmon = sysfs(&[("hwmon0", &cros_ec(cpu))])?;
+            assert_eq!(heat_in(zones.path(), hwmon.path())?, heat, "{cpu}");
+            assert_eq!(heat_in(&missing, hwmon.path())?, heat, "{cpu}, no zones");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hot_zone_needs_no_embedded_controller() -> anyhow::Result<()> {
+        let zone = |temp| {
+            [
+                ("temp", temp),
+                ("trip_point_0_type", "passive"),
+                ("trip_point_0_temp", "95000"),
+            ]
+        };
+        // Reading hwmon fails, because it is a file.
+        let hwmon = tempfile::NamedTempFile::new()?;
+        let hot = sysfs(&[("thermal_zone0", &zone("95000"))])?;
+        fix_trips(&hot)?;
+        assert_eq!(heat_in(hot.path(), hwmon.path())?, Heat::Hot);
+        let normal = sysfs(&[("thermal_zone0", &zone("60000"))])?;
+        fix_trips(&normal)?;
+        assert!(matches!(
+            heat_in(normal.path(), hwmon.path()),
+            Err(SysfsError::Read { path, .. }) if path == hwmon.path()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_embedded_controller_has_limits() -> anyhow::Result<()> {
+        // An SPD5118 memory sensor's `max` only raises an alarm.
+        let root = sysfs(&[(
+            "hwmon0",
+            &[
+                ("name", "spd5118"),
+                ("temp1_input", "60000"),
+                ("temp1_max", "55000"),
+            ],
+        )])?;
+        assert_eq!(ec_heat(root.path())?, Heat::Unknown);
+        assert_eq!(ec_heat(&root.path().join("missing"))?, Heat::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn an_embedded_controller_without_limits_doesnt_count() -> anyhow::Result<()> {
+        // Older kernels list no thresholds.
+        for thresholds in [
+            &[("temp1_max", "-273000"), ("temp1_crit", "-273000")][..],
+            &[],
+        ] {
+            let sensor = [("name", "cros_ec"), ("temp1_input", "99000")];
+            let root = sysfs(&[("hwmon0", &[&sensor[..], thresholds].concat())])?;
+            assert_eq!(ec_heat(root.path())?, Heat::Unknown, "{thresholds:?}");
+        }
+        Ok(())
+    }
+
+    fn add_unreadable_sensor(root: &TempDir) -> anyhow::Result<()> {
+        let chip = root.path().join("hwmon0");
+        fs::write(chip.join("temp9_max"), "70000\n")?;
+        // Reading a dangling link fails, as reading a sensor without power does.
+        symlink(root.path().join("missing"), chip.join("temp9_input"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_embedded_controller_sensor_without_a_reading_doesnt_count() -> anyhow::Result<()> {
+        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+            let root = sysfs(&[("hwmon0", &cros_ec(cpu))])?;
+            add_unreadable_sensor(&root)?;
+            assert_eq!(ec_heat(root.path())?, heat, "{cpu}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_embedded_controller_with_limits_needs_a_temperature() -> anyhow::Result<()> {
+        let root = sysfs(&[(
+            "hwmon0",
+            &[
+                ("name", "cros_ec"),
+                ("temp1_input", "40000"),
+                ("temp1_max", "-273000"),
+            ],
+        )])?;
+        add_unreadable_sensor(&root)?;
+        assert!(matches!(
+            ec_heat(root.path()),
+            Err(SysfsError::NoEcTemp(chip)) if chip.ends_with("hwmon0")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_embedded_controller_s_temperatures_count() -> anyhow::Result<()> {
+        let fan = [("fan1_input", "9000"), ("fan1_max", "5000")];
+        let root = sysfs(&[("hwmon0", &[&[("name", "cros_ec")][..], &fan].concat())])?;
+        assert_eq!(ec_heat(root.path())?, Heat::Unknown);
+        let root = sysfs(&[("hwmon0", &[&cros_ec("60000")[..], &fan].concat())])?;
+        assert_eq!(ec_heat(root.path())?, Heat::Normal);
         Ok(())
     }
 

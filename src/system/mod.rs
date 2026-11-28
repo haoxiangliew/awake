@@ -4,7 +4,7 @@
 //! | | macOS | Linux |
 //! | --- | --- | --- |
 //! | Power status | `pmset -g batt` | `/sys/class/power_supply` |
-//! | Heat | thermal pressure from `powermetrics` | `/sys/class/thermal` |
+//! | Heat | thermal pressure from `powermetrics` | `/sys/class/thermal` and `cros_ec` hwmon |
 //! | Sleep block | `pmset -a disablesleep 1` | logind inhibitor lock via `systemd-inhibit` |
 //! | Needs root | yes | no, in an active local session |
 //! | Ends on SIGKILL | yes, a guard process re-enables sleep | yes, the lock ends with awake |
