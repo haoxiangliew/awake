@@ -41,8 +41,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reports awake's status. Skips it if the write would stall awake, because a stalled awake keeps
-/// sleep blocked without checking its limits.
+/// Skips `message` if the write would stall awake, because a stalled awake keeps sleep blocked
+/// without checking its limits.
 fn report(message: impl Display) {
     if !system::write_stalls(io::stderr()) {
         print(message);

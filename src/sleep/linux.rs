@@ -18,13 +18,9 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::system::command::{self, Stderr};
+use crate::system::command::{self, Stderr, TRUSTED_PATH};
 
 const PROGRAM: &str = "systemd-inhibit";
-
-/// Where to find `systemd-inhibit` and `cat`. awake may run as root through sudo, so it never
-/// uses the caller's `PATH`. NixOS keeps both in `/run/current-system/sw/bin`.
-const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
 
 const ARGS: &[&str] = &[
     "--what=sleep:idle:handle-lid-switch",

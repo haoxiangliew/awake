@@ -135,8 +135,8 @@ fn read_battery(dir: &Path) -> Result<Battery, SysfsError> {
     })
 }
 
-/// Reads `capacity`. Some drivers have none. Then the charge is `energy_now` or `charge_now`,
-/// whichever matches the size, as a share of the size. `None` if the battery reports neither.
+/// Some drivers have no `capacity`. Then the charge is `energy_now` or `charge_now`, whichever
+/// matches the size, as a share of the size.
 fn read_charge(dir: &Path, size: Option<Size>) -> Result<Option<Percent>, SysfsError> {
     let path = dir.join("capacity");
     if let Some(capacity) = read(&path)? {
@@ -371,8 +371,7 @@ fn cooled_trips(zone: &Path) -> Result<Vec<u32>, SysfsError> {
     Ok(trips)
 }
 
-/// Whether the file's mode lets anyone write it. The kernel sets that only on a trip point that
-/// user space can set.
+/// The kernel makes a trip point writable only if user space can set it.
 fn is_writable(path: &Path) -> Result<bool, SysfsError> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.permissions().mode() & 0o222 != 0),
@@ -421,7 +420,6 @@ struct Supplies {
     batteries: Vec<Battery>,
     /// Whether any external supply, such as `Mains` or `USB`, reports `online`.
     external: bool,
-    /// Whether any external supply is plugged in.
     external_online: bool,
 }
 

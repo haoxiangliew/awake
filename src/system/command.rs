@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
 
+/// Where to find Linux programs such as `systemd-inhibit` and `cat`. awake may run as root through
+/// sudo, so it never uses the caller's `PATH`. NixOS keeps them in `/run/current-system/sw/bin`.
+pub(crate) const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
+
 /// `pmset` normally takes well under a second.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 

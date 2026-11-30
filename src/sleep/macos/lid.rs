@@ -8,10 +8,8 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::system::command::{self, CommandError};
-use crate::system::pmset;
-
-const IOREG: &str = "/usr/sbin/ioreg";
-const CLOSED: &str = "AppleClamshellState";
+use crate::system::lid::{self, LidError};
+use crate::system::{Platform, pmset};
 
 const SYSTEM_PROFILER: &str = "/usr/sbin/system_profiler";
 const DISPLAYS: &str = "SPDisplaysDataType";
@@ -21,15 +19,12 @@ const DISPLAYS: &str = "SPDisplaysDataType";
 const DISPLAYS_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
-pub(crate) enum LidError {
+pub(crate) enum DisplayError {
+    #[error(transparent)]
+    Lid(#[from] LidError),
+
     #[error(transparent)]
     Run(#[from] CommandError),
-
-    #[error("`ioreg` reports no {CLOSED}")]
-    NoState,
-
-    #[error("invalid {CLOSED} value {0:?} from `ioreg`")]
-    State(String),
 
     #[error("`system_profiler {DISPLAYS}` printed invalid JSON")]
     Json(#[source] serde_json::Error),
@@ -54,20 +49,17 @@ pub(crate) struct Lid {
 }
 
 impl Lid {
-    /// `None` on a Mac without a lid. Also looks for an external display once, so a Mac where
-    /// awake can't do that fails before awake disables sleep.
-    pub(crate) fn find() -> Result<Option<Self>, LidError> {
-        if is_closed()?.is_none() {
-            return Ok(None);
-        }
+    /// For a Mac with a lid. Looks for an external display once, so a Mac where awake can't do
+    /// that fails before awake disables sleep.
+    pub(crate) fn new() -> Result<Self, DisplayError> {
         has_external_display()?;
-        Ok(Some(Self { seen: Seen::Open }))
+        Ok(Self { seen: Seen::Open })
     }
 
     /// Turns the display off once each time the lid closes or the external display goes away.
     /// Returns whether it did.
-    pub(crate) fn watch(&mut self) -> Result<bool, LidError> {
-        let closed = is_closed()?.ok_or(LidError::NoState)?;
+    pub(crate) fn watch(&mut self) -> Result<bool, DisplayError> {
+        let closed = lid::is_closed(Platform::MacOs)?;
         let now = Instant::now();
         if !self.should_look(closed, now) {
             return Ok(false);
@@ -76,7 +68,7 @@ impl Lid {
             return Ok(false);
         }
         // The lid may have opened while `system_profiler` ran.
-        if !is_closed()?.ok_or(LidError::NoState)? {
+        if !lid::is_closed(Platform::MacOs)? {
             self.seen = Seen::Open;
             return Ok(false);
         }
@@ -112,51 +104,28 @@ impl Lid {
     }
 }
 
-/// `None` on a Mac without a lid.
-fn is_closed() -> Result<Option<bool>, LidError> {
-    parse_closed(&command::output(IOREG, &["-r", "-k", CLOSED, "-d", "1"])?)
-}
-
-/// Finds a line such as `"AppleClamshellState" = Yes`. `ioreg` prints nothing on a Mac without a
-/// lid, which gives `None`.
-fn parse_closed(output: &str) -> Result<Option<bool>, LidError> {
-    if output.trim().is_empty() {
-        return Ok(None);
-    }
-    let prefix = format!("\"{CLOSED}\" = ");
-    let value = output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix(&prefix))
-        .ok_or(LidError::NoState)?;
-    match value {
-        "Yes" => Ok(Some(true)),
-        "No" => Ok(Some(false)),
-        other => Err(LidError::State(other.to_owned())),
-    }
-}
-
-fn has_external_display() -> Result<bool, LidError> {
+fn has_external_display() -> Result<bool, DisplayError> {
     parse_external(&command::output(SYSTEM_PROFILER, &[DISPLAYS, "-json"])?)
 }
 
 /// Whether `system_profiler` lists a display in use that isn't built in. It lists the displays
 /// under each graphics card, and leaves the built-in one out once the lid is closed and another
 /// display is in use.
-fn parse_external(output: &str) -> Result<bool, LidError> {
-    let report: Value = serde_json::from_str(output).map_err(LidError::Json)?;
+fn parse_external(output: &str) -> Result<bool, DisplayError> {
+    let report: Value = serde_json::from_str(output).map_err(DisplayError::Json)?;
     let cards = report
         .get(DISPLAYS)
         .and_then(Value::as_array)
-        .ok_or(LidError::Displays)?;
+        .ok_or(DisplayError::Displays)?;
     let mut external = false;
     for card in cards {
-        let card = card.as_object().ok_or(LidError::Displays)?;
+        let card = card.as_object().ok_or(DisplayError::Displays)?;
         // A graphics card with no display in use has no list.
         let Some(displays) = card.get("spdisplays_ndrvs") else {
             continue;
         };
-        for display in displays.as_array().ok_or(LidError::Displays)? {
-            let display = display.as_object().ok_or(LidError::Displays)?;
+        for display in displays.as_array().ok_or(DisplayError::Displays)? {
+            let display = display.as_object().ok_or(DisplayError::Displays)?;
             external |= is_in_use(display)? && !is_built_in(display)?;
         }
     }
@@ -164,14 +133,14 @@ fn parse_external(output: &str) -> Result<bool, LidError> {
 }
 
 /// Some Macs also list each empty connector as a display.
-fn is_in_use(display: &Map<String, Value>) -> Result<bool, LidError> {
+fn is_in_use(display: &Map<String, Value>) -> Result<bool, DisplayError> {
     Ok(
         text(display, "spdisplays_status")? != Some("spdisplays_not_connected")
             && text(display, "spdisplays_online")? != Some("spdisplays_no"),
     )
 }
 
-fn is_built_in(display: &Map<String, Value>) -> Result<bool, LidError> {
+fn is_built_in(display: &Map<String, Value>) -> Result<bool, DisplayError> {
     Ok(
         text(display, "spdisplays_connection_type")? == Some("spdisplays_internal")
             || text(display, "spdisplays_display_type")?
@@ -179,40 +148,16 @@ fn is_built_in(display: &Map<String, Value>) -> Result<bool, LidError> {
     )
 }
 
-fn text<'a>(display: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, LidError> {
+fn text<'a>(display: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, DisplayError> {
     display
         .get(key)
-        .map(|value| value.as_str().ok_or(LidError::Displays))
+        .map(|value| value.as_str().ok_or(DisplayError::Displays))
         .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_the_lid_state() -> anyhow::Result<()> {
-        let ioreg = |closed| {
-            format!(
-                "+-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000117>\n    {{\n      \
-                 \"AppleClamshellCausesSleep\" = No\n      \
-                 \"{CLOSED}\" = {closed}\n    }}\n"
-            )
-        };
-        assert_eq!(parse_closed(&ioreg("Yes"))?, Some(true));
-        assert_eq!(parse_closed(&ioreg("No"))?, Some(false));
-        // A desktop Mac has no lid.
-        assert_eq!(parse_closed("\n")?, None);
-        assert!(matches!(
-            parse_closed(&ioreg("Maybe")),
-            Err(LidError::State(value)) if value == "Maybe"
-        ));
-        assert!(matches!(
-            parse_closed("+-o IOPMrootDomain  <class IOPMrootDomain>\n"),
-            Err(LidError::NoState)
-        ));
-        Ok(())
-    }
 
     /// `system_profiler SPDisplaysDataType -json` with `displays` under one graphics card.
     fn profile(displays: &str) -> String {
@@ -251,7 +196,7 @@ mod tests {
         assert!(!parse_external(
             r#"{"SPDisplaysDataType": [{"_name": "Apple M3 Pro"}]}"#
         )?);
-        assert!(matches!(parse_external("{}"), Err(LidError::Displays)));
+        assert!(matches!(parse_external("{}"), Err(DisplayError::Displays)));
         for malformed in [
             r#"{"SPDisplaysDataType": [null]}"#,
             r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": "none"}]}"#,
@@ -259,13 +204,13 @@ mod tests {
             r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": [{"spdisplays_online": 1}]}]}"#,
         ] {
             assert!(
-                matches!(parse_external(malformed), Err(LidError::Displays)),
+                matches!(parse_external(malformed), Err(DisplayError::Displays)),
                 "{malformed}"
             );
         }
         assert!(matches!(
             parse_external("Displays:"),
-            Err(LidError::Json(_))
+            Err(DisplayError::Json(_))
         ));
         Ok(())
     }

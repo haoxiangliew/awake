@@ -55,7 +55,6 @@ echo 2>/dev/null >&0
 while read -r _; do :; done
 restore "$@""#;
 
-/// The guard's exit status when the switch worked, but the query didn't show sleep as enabled.
 const UNCONFIRMED: i32 = 90;
 
 /// A command that disables sleep when given `1`, and re-enables it when given `0`. Tests use a

@@ -57,7 +57,6 @@ pub(crate) fn heat(platform: Platform) -> Result<Heat, PowerError> {
     }
 }
 
-/// A battery charge from 0 to 100 percent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Percent(u8);
 
@@ -110,7 +109,6 @@ pub(crate) enum Source {
     /// A charger that is plugged in, but the battery still drains. The battery limit applies,
     /// but the `--unplugged` count restarts.
     WeakCharger,
-    /// The internal battery, which drains.
     Battery,
     /// An external UPS. The internal battery, if any, doesn't drain.
     Ups,

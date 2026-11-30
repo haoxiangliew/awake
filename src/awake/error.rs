@@ -5,8 +5,9 @@ use thiserror::Error;
 use super::signals::SignalsError;
 use crate::power::{Percent, PowerError};
 use crate::sleep::linux::{self, InhibitError};
-use crate::sleep::macos::{LidError, PmsetError, RESTORE_HINT};
+use crate::sleep::macos::{DisplayError, PmsetError, RESTORE_HINT};
 use crate::sleep::{ReleaseError, SleepError};
+use crate::system::lid::LidError;
 
 #[derive(Debug, Error)]
 pub(crate) enum Error {
@@ -46,8 +47,11 @@ pub(crate) enum Error {
     #[error("can't check that sleep is still disabled")]
     Check(#[source] SleepError),
 
-    #[error("can't watch the lid")]
+    #[error("can't tell whether the lid is closed")]
     Lid(#[source] LidError),
+
+    #[error("can't watch the lid")]
+    Display(#[source] DisplayError),
 
     /// Nothing would re-enable sleep if awake were killed, so awake stops.
     #[error(transparent)]
@@ -79,6 +83,10 @@ impl Error {
             Self::NotRoot => Some("run the same command with sudo"),
             Self::Overheating => Some("let it cool down, or pass --ignore-heat"),
             Self::Heat(_) | Self::HeatLost => Some("pass --ignore-heat to run without this check"),
+            // On Linux, only the `--unplugged` count reads the lid.
+            Self::Lid(LidError::Busctl(_) | LidError::Logind(_)) => {
+                Some("pass --unplugged off to run without this check")
+            }
             Self::Restore(PmsetError::Running) => Some(
                 "the running awake re-enables sleep when it stops. If none is running, run `sudo \
                  pmset -a disablesleep 0`",
@@ -100,6 +108,7 @@ impl Error {
             | Self::Lost(_)
             | Self::Check(_)
             | Self::Lid(_)
+            | Self::Display(_)
             | Self::GuardExited(_)
             | Self::Release(_) => None,
         }
@@ -131,5 +140,28 @@ mod tests {
         };
         let err = Error::Disable(SleepError::Pmset(PmsetError::DisableTimedOut(timed_out)));
         assert_eq!(err.hint(), Some(RESTORE_HINT));
+    }
+
+    #[test]
+    fn only_a_lid_that_logind_cant_report_hints_at_unplugged_off() {
+        let failed = |command: &str| CommandError::TimedOut {
+            command: command.to_owned(),
+            timeout: Duration::from_secs(10),
+        };
+        let hint = Some("pass --unplugged off to run without this check");
+        for err in [
+            LidError::Busctl(failed("busctl get-property")),
+            LidError::Logind("b maybe".to_owned()),
+        ] {
+            assert_eq!(Error::Lid(err).hint(), hint);
+        }
+        // On macOS, awake fails without the lid even with `--unplugged off`.
+        for err in [
+            LidError::Ioreg(failed("ioreg -r")),
+            LidError::NoState,
+            LidError::State("Maybe".to_owned()),
+        ] {
+            assert_eq!(Error::Lid(err).hint(), None);
+        }
     }
 }

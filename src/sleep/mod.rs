@@ -6,7 +6,7 @@ pub(crate) mod macos;
 use thiserror::Error;
 
 use self::linux::{InhibitError, Inhibitor, Pending};
-use self::macos::{Lid, LidError, PmsetError, SleepDisabled};
+use self::macos::{DisplayError, Lid, PmsetError, SleepDisabled};
 use crate::system::Platform;
 
 #[derive(Debug, Error)]
@@ -39,11 +39,12 @@ pub(crate) enum ReleaseError {
     Inhibit(linux::ReleaseError),
 }
 
-/// Finding the lid takes a moment, so awake does it before its last check for a stop.
-pub(crate) fn find_lid(platform: Platform) -> Result<Option<Lid>, LidError> {
+/// Only macOS needs awake to turn the display off. Looking for an external display takes a moment,
+/// so awake does this before its last check for a stop.
+pub(crate) fn watch_lid(platform: Platform, has_lid: bool) -> Result<Option<Lid>, DisplayError> {
     match platform {
-        Platform::MacOs => Lid::find(),
-        Platform::Linux => Ok(None),
+        Platform::MacOs if has_lid => Lid::new().map(Some),
+        Platform::MacOs | Platform::Linux => Ok(None),
     }
 }
 

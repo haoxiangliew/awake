@@ -35,7 +35,8 @@ struct Cli {
     #[arg(short, long, value_name = "DURATION", value_parser = parse_duration)]
     timeout: Option<Duration>,
 
-    /// Stop after this long on battery power without a break, or "off" for no limit.
+    /// Stop after this long on battery power with the lid closed, without a break, or "off" for no
+    /// limit.
     #[arg(
         short,
         long,

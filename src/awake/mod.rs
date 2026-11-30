@@ -16,7 +16,7 @@ use crate::cli::Awake;
 use crate::power::{self, Heat, Percent, PowerStatus, Source};
 use crate::sleep::macos::Lid;
 use crate::sleep::{self, Blocking, SleepBlock, macos};
-use crate::system::Platform;
+use crate::system::{Platform, lid};
 use crate::{report, report_error};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -32,14 +32,8 @@ const COOL_LIMIT: Duration = Duration::from_mins(1);
 enum Stop {
     Signal,
     TimeUp,
-    /// The battery fell below `min` while it may have been draining.
-    BatteryLow {
-        charge: Percent,
-        min: Percent,
-    },
-    /// The computer ran on battery power for this long without a break.
+    BatteryLow { charge: Percent, min: Percent },
     Unplugged(Duration),
-    /// The computer stayed too hot for this long.
     Hot(Duration),
     Overheating,
 }
@@ -50,7 +44,11 @@ impl fmt::Display for Stop {
             Self::Signal => f.write_str("stopped"),
             Self::TimeUp => f.write_str("time is up"),
             Self::BatteryLow { charge, min } => write!(f, "battery at {charge}, below {min}"),
-            Self::Unplugged(limit) => write!(f, "unplugged for {}", format_duration(*limit)),
+            Self::Unplugged(limit) => write!(
+                f,
+                "unplugged with the lid closed for {}",
+                format_duration(*limit)
+            ),
             Self::Hot(limit) => write!(
                 f,
                 "the computer was too hot for {}",
@@ -87,24 +85,31 @@ impl Spell {
 #[derive(Debug)]
 struct Unplugged {
     limit: Duration,
-    on_battery: Spell,
+    closed_on_battery: Spell,
 }
 
 impl Unplugged {
     fn new(limit: Duration) -> Self {
         Self {
             limit,
-            on_battery: Spell::default(),
+            closed_on_battery: Spell::default(),
         }
     }
 
-    /// An unknown source restarts the count, because the computer may be plugged in.
-    fn update(&self, source: Source, now: Instant) -> Option<Stop> {
-        if source != Source::Battery {
-            self.on_battery.end();
-            return None;
+    /// An open lid restarts the count, because someone is using the computer. So does an unknown
+    /// source, because the computer may be plugged in.
+    fn update(
+        &self,
+        source: Source,
+        lid_closed: impl FnOnce() -> Result<bool, Error>,
+        now: Instant,
+    ) -> Result<Option<Stop>, Error> {
+        if source != Source::Battery || !lid_closed()? {
+            self.closed_on_battery.end();
+            return Ok(None);
         }
-        (self.on_battery.run(now) >= self.limit).then_some(Stop::Unplugged(self.limit))
+        let ran = self.closed_on_battery.run(now);
+        Ok((ran >= self.limit).then_some(Stop::Unplugged(self.limit)))
     }
 }
 
@@ -129,7 +134,6 @@ impl HotSpell {
         self.hot.is_running()
     }
 
-    /// Cooler readings end the count only once they span [`COOL_LIMIT`], and never stop awake.
     fn update(&self, hot: bool, now: Instant) -> Option<Stop> {
         if hot {
             self.cool.end();
@@ -203,9 +207,9 @@ struct Watch<'a> {
     platform: Platform,
     signals: &'a StopSignals,
     deadline: Option<Instant>,
-    /// In `Watch`, so the count also runs while logind decides.
+    /// `None` without a limit, or on a Mac without a lid. In `Watch`, so the count also runs while
+    /// logind decides.
     unplugged: Option<Unplugged>,
-    /// `None` when heat doesn't stop awake.
     watched_heat: Option<HeatWatch>,
     args: &'a Awake,
 }
@@ -214,14 +218,21 @@ impl Watch<'_> {
     fn battery(&self) -> Result<(PowerStatus, Option<Stop>), Error> {
         let status = power::status(self.platform).map_err(Error::Status)?;
         let min = self.args.min_battery;
-        let low = status
-            .below(min)
-            .map(|charge| Stop::BatteryLow { charge, min });
-        let stop = low.or_else(|| {
-            let unplugged = self.unplugged.as_ref()?;
-            unplugged.update(status.source, Instant::now())
-        });
-        Ok((status, stop))
+        if let Some(charge) = status.below(min) {
+            return Ok((status, Some(Stop::BatteryLow { charge, min })));
+        }
+        let Some(unplugged) = &self.unplugged else {
+            return Ok((status, None));
+        };
+        let lid_closed = || lid::is_closed(self.platform).map_err(Error::Lid);
+        Ok((
+            status,
+            unplugged.update(status.source, lid_closed, Instant::now())?,
+        ))
+    }
+
+    fn unplugged_limit(&self) -> Option<Duration> {
+        self.unplugged.as_ref().map(|unplugged| unplugged.limit)
     }
 
     fn power(&self) -> Result<(PowerStatus, Option<Stop>), Error> {
@@ -319,11 +330,20 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     } else {
         checks_heat(platform, args.hot)?
     };
+    // On Linux, only the `--unplugged` count needs the lid. macOS also turns the display off.
+    let has_lid = match (platform, args.unplugged) {
+        (Platform::Linux, None) => false,
+        (Platform::MacOs, _) | (Platform::Linux, Some(_)) => {
+            lid::exists(platform).map_err(Error::Lid)?
+        }
+    };
+    // Without a lid, the lid is never closed, so the count would never run.
+    let unplugged = args.unplugged.filter(|_| has_lid).map(Unplugged::new);
     let watch = Watch {
         platform,
         signals: &signals,
         deadline,
-        unplugged: args.unplugged.map(Unplugged::new),
+        unplugged,
         watched_heat,
         args,
     };
@@ -331,7 +351,7 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
         return Err(Error::BatteryLow { charge, min });
     }
 
-    let lid = sleep::find_lid(platform).map_err(Error::Lid)?;
+    let lid = sleep::watch_lid(platform, has_lid).map_err(Error::Display)?;
     let mut block = match block_sleep(&watch)? {
         Start::Blocked(block) => block,
         Start::Stopped(stop) => {
@@ -430,6 +450,7 @@ fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Re
     }
     report(start_message(
         watch.args,
+        watch.unplugged_limit(),
         status,
         watch.watched_heat.as_ref(),
     ));
@@ -440,14 +461,19 @@ fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Re
     watch_block(watch, block, lid, status.source)
 }
 
-fn start_message(args: &Awake, status: PowerStatus, heat: Option<&HeatWatch>) -> String {
+fn start_message(
+    args: &Awake,
+    unplugged: Option<Duration>,
+    status: PowerStatus,
+    heat: Option<&HeatWatch>,
+) -> String {
     let (duration, sooner) = match args.timeout {
         Some(timeout) => (format!(" for {}", format_duration(timeout)), " sooner"),
         None => (String::new(), ""),
     };
     let low = format!("below {} on battery power", args.min_battery);
     // The `--unplugged` count never runs on an unknown power source.
-    let unplugged = unplugged_stop(args).filter(|_| status.source != Source::Unknown);
+    let unplugged = unplugged_stop(unplugged).filter(|_| status.source != Source::Unknown);
     let hot = heat.map(|heat| match heat {
         HeatWatch::TooHot { overheating, .. } => {
             let or_overheating = if *overheating { " or overheating" } else { "" };
@@ -480,7 +506,7 @@ fn watch_block(
     let mut checked = Instant::now();
     watch.until_stop(interval, || {
         if let Some(lid) = &mut lid
-            && lid.watch().map_err(Error::Lid)?
+            && lid.watch().map_err(Error::Display)?
         {
             report("the lid is closed, so awake turned the display off");
         }
@@ -492,7 +518,7 @@ fn watch_block(
         let (status, stop) = watch.power()?;
         if stop.is_none() && status.source != source {
             source = status.source;
-            report(power_change(status, watch.args));
+            report(power_change(status, watch.args, watch.unplugged_limit()));
         }
         Ok(stop)
     })
@@ -507,11 +533,11 @@ fn next_wait(deadline: Option<Instant>, interval: Duration) -> Option<Duration> 
     (!left.is_zero()).then(|| left.min(interval))
 }
 
-fn power_change(status: PowerStatus, args: &Awake) -> String {
+fn power_change(status: PowerStatus, args: &Awake, unplugged: Option<Duration>) -> String {
     if !status.source.may_drain() {
         return describe_power(status);
     }
-    let unplugged = unplugged_stop(args)
+    let unplugged = unplugged_stop(unplugged)
         .filter(|_| status.source == Source::Battery)
         .map(|unplugged| format!(" or {unplugged}"))
         .unwrap_or_default();
@@ -522,9 +548,13 @@ fn power_change(status: PowerStatus, args: &Awake) -> String {
     )
 }
 
-fn unplugged_stop(args: &Awake) -> Option<String> {
-    args.unplugged
-        .map(|limit| format!("after {} unplugged", format_duration(limit)))
+fn unplugged_stop(limit: Option<Duration>) -> Option<String> {
+    limit.map(|limit| {
+        format!(
+            "after {} unplugged with the lid closed",
+            format_duration(limit)
+        )
+    })
 }
 
 fn describe_power(status: PowerStatus) -> String {
@@ -576,27 +606,35 @@ mod tests {
             spell: HotSpell::new(args.hot),
             overheating,
         };
+        let unplugged = args.unplugged;
         assert_eq!(
-            start_message(&args, on(Source::Ac), None),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or after 30m unplugged"
+            start_message(&args, unplugged, on(Source::Ac), None),
+            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or after 30m unplugged \
+             with the lid closed"
         );
         assert_eq!(
-            start_message(&args, on(Source::Unknown), None),
+            start_message(&args, unplugged, on(Source::Unknown), None),
+            "sleep disabled. Stops on Ctrl-C or below 20% on battery power"
+        );
+        // A Mac without a lid has no unplugged limit.
+        assert_eq!(
+            start_message(&args, None, on(Source::Battery), None),
             "sleep disabled. Stops on Ctrl-C or below 20% on battery power"
         );
         assert_eq!(
-            start_message(&args, on(Source::Ac), Some(&too_hot(true))),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, after 30m unplugged, or \
-             when too hot for 10m or overheating"
+            start_message(&args, unplugged, on(Source::Ac), Some(&too_hot(true))),
+            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, after 30m unplugged with \
+             the lid closed, or when too hot for 10m or overheating"
         );
         // Nothing reports overheating, so awake doesn't say that it stops then.
         assert_eq!(
-            start_message(&args, on(Source::Unknown), Some(&too_hot(false))),
+            start_message(&args, unplugged, on(Source::Unknown), Some(&too_hot(false))),
             "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or when too hot for 10m"
         );
         assert_eq!(
             start_message(
                 &args,
+                unplugged,
                 on(Source::Unknown),
                 Some(&HeatWatch::OnlyOverheating)
             ),
@@ -759,28 +797,55 @@ mod tests {
     }
 
     #[test]
-    fn stops_after_the_battery_drains_for_the_limit() -> anyhow::Result<()> {
+    fn stops_after_the_battery_drains_with_the_lid_closed_for_the_limit() -> anyhow::Result<()> {
         let unplugged = Unplugged::new(Duration::from_hours(1));
         let start = Instant::now();
-        let stop_at = |source, minutes| -> anyhow::Result<Option<String>> {
+        let stop_at = |source, closed, minutes| -> anyhow::Result<Option<String>> {
             let now = start
                 .checked_add(Duration::from_mins(minutes))
                 .ok_or_else(|| anyhow::anyhow!("{minutes} minutes overflow"))?;
-            Ok(unplugged.update(source, now).map(|stop| stop.to_string()))
+            let stop = unplugged.update(source, || Ok(closed), now)?;
+            Ok(stop.map(|stop| stop.to_string()))
         };
-        let reached = Some("unplugged for 1h".to_owned());
+        let reached = Some("unplugged with the lid closed for 1h".to_owned());
 
-        assert_eq!(stop_at(Source::Ac, 0)?, None);
-        assert_eq!(stop_at(Source::Battery, 10)?, None);
-        assert_eq!(stop_at(Source::Battery, 69)?, None);
-        assert_eq!(stop_at(Source::Battery, 70)?, reached);
-        // A check that doesn't find battery power restarts the count.
-        for (restart, source) in [(80, Source::Ups), (160, Source::Unknown)] {
-            assert_eq!(stop_at(source, restart)?, None);
-            assert_eq!(stop_at(Source::Battery, restart + 10)?, None);
-            assert_eq!(stop_at(Source::Battery, restart + 69)?, None);
-            assert_eq!(stop_at(Source::Battery, restart + 70)?, reached);
+        assert_eq!(stop_at(Source::Ac, true, 0)?, None);
+        // Someone is using the computer, so the count doesn't run.
+        assert_eq!(stop_at(Source::Battery, false, 5)?, None);
+        assert_eq!(stop_at(Source::Battery, false, 300)?, None);
+        assert_eq!(stop_at(Source::Battery, true, 310)?, None);
+        assert_eq!(stop_at(Source::Battery, true, 369)?, None);
+        assert_eq!(stop_at(Source::Battery, true, 370)?, reached);
+        // A check that doesn't find battery power or a closed lid restarts the count.
+        for (restart, source, closed) in [
+            (380, Source::Ups, true),
+            (460, Source::Unknown, true),
+            (540, Source::Battery, false),
+        ] {
+            assert_eq!(stop_at(source, closed, restart)?, None);
+            assert_eq!(stop_at(Source::Battery, true, restart + 10)?, None);
+            assert_eq!(stop_at(Source::Battery, true, restart + 69)?, None);
+            assert_eq!(stop_at(Source::Battery, true, restart + 70)?, reached);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_lid_only_on_battery_power() -> anyhow::Result<()> {
+        let unplugged = Unplugged::new(Duration::from_mins(30));
+        let now = Instant::now();
+        for source in [Source::Ac, Source::Ups, Source::Unknown] {
+            let lid = || Err(Error::Lid(lid::LidError::NoState));
+            assert!(unplugged.update(source, lid, now)?.is_none(), "{source:?}");
+        }
+        assert!(matches!(
+            unplugged.update(
+                Source::Battery,
+                || Err(Error::Lid(lid::LidError::NoState)),
+                now
+            ),
+            Err(Error::Lid(_))
+        ));
         Ok(())
     }
 }
