@@ -1,5 +1,3 @@
-//! Running helper commands, and showing their failures.
-
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read};
@@ -13,7 +11,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use thiserror::Error;
 
-/// How long a helper command may run. `pmset` normally takes well under a second.
+/// `pmset` normally takes well under a second.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
@@ -50,22 +48,20 @@ pub(crate) enum CommandError {
     },
 }
 
-/// Runs `command` and returns its stdout. Fails if it exits with an error, or runs longer than
-/// [`TIMEOUT`].
+/// Returns the stdout of `command`.
 pub(crate) fn run(command: Command, stdin: Stdio) -> Result<String, CommandError> {
     run_within(command, stdin, TIMEOUT)
 }
 
-/// Runs `program` with `args` like [`run`]. Give `program` as an absolute path, so `sudo` and a
-/// changed `PATH` can't run another one.
+/// Give `program` as an absolute path, so `sudo` and a changed `PATH` can't run another one.
 pub(crate) fn output(program: &str, args: &[&str]) -> Result<String, CommandError> {
     let mut command = Command::new(program);
     command.args(args);
     run(command, Stdio::null())
 }
 
-/// Runs `command` like [`run`], but kills it after `timeout`. awake doesn't wait for the killed
-/// command, because a command stuck in the kernel can ignore SIGKILL until it returns.
+/// Kills `command` after `timeout`, but doesn't wait for it, because a command stuck in the kernel
+/// can ignore SIGKILL until it returns.
 fn run_within(
     mut command: Command,
     stdin: Stdio,
@@ -119,7 +115,7 @@ fn run_within(
     })
 }
 
-/// Reads each pipe to its end, or returns `None` once `deadline` passes.
+/// `None` once `deadline` passes.
 fn read_all<R: AsFd + Read, const N: usize>(
     pipes: [R; N],
     deadline: Instant,
@@ -151,7 +147,7 @@ fn read_all<R: AsFd + Read, const N: usize>(
     Ok(Some(outputs.map(|output| output.bytes)))
 }
 
-/// Waits for `child` to exit, or returns `None` once `deadline` passes.
+/// `None` once `deadline` passes.
 fn exit_by(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
@@ -179,7 +175,7 @@ impl<R: Read> Output<R> {
         }
     }
 
-    /// Reads what the pipe holds. Call it only once `poll` shows the pipe is ready.
+    /// Call it only once `poll` shows the pipe is ready.
     fn read(&mut self) -> io::Result<()> {
         let Some(pipe) = &mut self.pipe else {
             return Ok(());
@@ -230,8 +226,7 @@ impl Stderr {
         Self(String::from_utf8_lossy(bytes).trim().to_owned())
     }
 
-    /// Reads the rest of `child`'s stderr, once. A failed read becomes the text, so callers keep
-    /// the exit status.
+    /// A failed read becomes the text, so callers keep the exit status.
     fn read(child: &mut Child) -> Self {
         let Some(mut pipe) = child.stderr.take() else {
             return Self(String::new());
@@ -243,8 +238,7 @@ impl Stderr {
         }
     }
 
-    /// Reads the rest of `child`'s stderr, then waits for `child` to exit. Returns `None` once
-    /// `deadline` passes.
+    /// `None` once `deadline` passes.
     pub(crate) fn wait_until(
         child: &mut Child,
         deadline: Instant,
@@ -259,7 +253,6 @@ impl Stderr {
         Ok(exit_by(child, deadline)?.map(|status| (status, stderr)))
     }
 
-    /// `child`'s exit status and the rest of its stderr, if it has exited.
     pub(crate) fn try_wait(child: &mut Child) -> io::Result<Option<(ExitStatus, Self)>> {
         Ok(child.try_wait()?.map(|status| (status, Self::read(child))))
     }

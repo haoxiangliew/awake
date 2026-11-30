@@ -1,5 +1,3 @@
-//! Why a run of awake failed, as the user sees it.
-
 use std::time::Duration;
 
 use thiserror::Error;
@@ -30,8 +28,8 @@ pub(crate) enum Error {
     #[error("can't read the power status")]
     Status(#[source] PowerError),
 
-    #[error("refusing to start, because the computer is too hot")]
-    TooHot,
+    #[error("refusing to start, because the computer is overheating")]
+    Overheating,
 
     #[error("can't read how hot the computer is")]
     Heat(#[source] PowerError),
@@ -76,11 +74,10 @@ impl Error {
         }
     }
 
-    /// What the user can do about the error, printed after it.
     pub(crate) fn hint(&self) -> Option<&'static str> {
         match self {
             Self::NotRoot => Some("run the same command with sudo"),
-            Self::TooHot => Some("let it cool down, or pass --ignore-heat"),
+            Self::Overheating => Some("let it cool down, or pass --ignore-heat"),
             Self::Heat(_) | Self::HeatLost => Some("pass --ignore-heat to run without this check"),
             Self::Restore(PmsetError::Running) => Some(
                 "the running awake re-enables sleep when it stops. If none is running, run `sudo \

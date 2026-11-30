@@ -37,7 +37,6 @@ impl Platform {
         }
     }
 
-    /// Whether awake has the permissions it needs to block sleep.
     pub(crate) fn has_permissions(self) -> bool {
         match self {
             Self::MacOs => geteuid().is_root(),

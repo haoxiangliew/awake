@@ -63,7 +63,6 @@ fn print(message: impl Display) {
     drop(writeln!(io::stderr().lock(), "awake: {message}"));
 }
 
-/// Shows an error and its chain of sources on one line, separated by `: `.
 struct Chain<'a>(&'a dyn StdError);
 
 impl Display for Chain<'_> {

@@ -1,5 +1,3 @@
-//! The macOS power status, from `pmset -g batt`, and heat, from `powermetrics`.
-
 use thiserror::Error;
 
 use super::{Heat, InvalidPercent, Percent, PowerStatus, Source};
@@ -20,7 +18,6 @@ pub(crate) enum BatteryError {
     Parse(#[source] ParseError),
 }
 
-/// Why `pmset -g batt` output doesn't make sense.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum ParseError {
     #[error("no \"drawing from\" line")]
@@ -52,25 +49,31 @@ pub(crate) fn power_status() -> Result<PowerStatus, BatteryError> {
     parse_battery(&pmset::run(BATTERY)?).map_err(BatteryError::Parse)
 }
 
-/// Reads the thermal pressure with `powermetrics`, which needs root.
+/// `powermetrics` needs root.
 pub(crate) fn heat() -> Result<Heat, HeatError> {
     let args = ["--samplers", "thermal", "-n", "1", "-i", "100"];
     parse_heat(&command::output(POWERMETRICS, &args)?)
 }
 
 /// Finds the level in `Current pressure level: Nominal`. macOS slows the computer from `Heavy` on.
+/// At `Trapping` it can't slow it down any further, and at `Sleeping` it is about to force sleep.
 fn parse_heat(output: &str) -> Result<Heat, HeatError> {
     let level = output
         .lines()
         .find_map(|line| line.trim().strip_prefix(PRESSURE))
         .ok_or(HeatError::NoPressure)?
         .trim();
-    match level {
-        "Nominal" | "Moderate" => Ok(Heat::Normal),
-        "Heavy" | "Trapping" | "Sleeping" => Ok(Heat::Hot),
-        "Undefined" => Ok(Heat::Unknown),
-        other => Err(HeatError::UnknownPressure(other.to_owned())),
-    }
+    let (hot, overheating) = match level {
+        "Nominal" | "Moderate" => (false, false),
+        "Heavy" => (true, false),
+        "Trapping" | "Sleeping" => (true, true),
+        "Undefined" => return Ok(Heat::default()),
+        other => return Err(HeatError::UnknownPressure(other.to_owned())),
+    };
+    Ok(Heat {
+        hot: Some(hot),
+        overheating: Some(overheating),
+    })
 }
 
 /// Parses `pmset -g batt`, such as:
@@ -124,7 +127,7 @@ fn parse_battery(output: &str) -> Result<PowerStatus, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::power::percent;
+    use crate::power::{heat_of, percent};
 
     #[test]
     fn battery_on_ac() -> anyhow::Result<()> {
@@ -178,16 +181,17 @@ mod tests {
                  {PRESSURE} {level}\n"
             )
         };
-        for (level, heat) in [
-            ("Nominal", Heat::Normal),
-            ("Moderate", Heat::Normal),
-            ("Heavy", Heat::Hot),
-            ("Trapping", Heat::Hot),
-            ("Sleeping", Heat::Hot),
-            ("Undefined", Heat::Unknown),
+        for (level, hot, overheating) in [
+            ("Nominal", false, false),
+            ("Moderate", false, false),
+            ("Heavy", true, false),
+            ("Trapping", true, true),
+            ("Sleeping", true, true),
         ] {
+            let heat = heat_of(Some(hot), Some(overheating));
             assert_eq!(parse_heat(&output(level))?, heat, "{level}");
         }
+        assert_eq!(parse_heat(&output("Undefined"))?, Heat::default());
         assert!(matches!(
             parse_heat(&output("Warm")),
             Err(HeatError::UnknownPressure(level)) if level == "Warm"

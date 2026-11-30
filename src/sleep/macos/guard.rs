@@ -86,16 +86,16 @@ impl Switch<'_> {
         PmsetError::DisableTimedOut(command::timed_out(&self.command("1"), timeout))
     }
 
-    /// Re-enables sleep, and checks that it took. The command holds `lock` until it ends, so if
-    /// awake is killed during the restore, a new awake can't disable sleep before it finishes.
+    /// The command holds `lock` until it ends, so if awake is killed during the restore, a new
+    /// awake can't disable sleep before it finishes.
     pub(super) fn restore(&self, lock: &RunLock) -> Result<(), PmsetError> {
         let lock = lock.share().map_err(PmsetError::Lock)?;
         command::run(self.command("0"), lock.into())?;
         (self.check)()
     }
 
-    /// Re-enables sleep like [`restore`](Self::restore), then kills `hung`. The guard dies last, so
-    /// if something kills awake meanwhile, the guard can still re-enable sleep.
+    /// Kills `hung` only after the restore, so if something kills awake meanwhile, the guard can
+    /// still re-enable sleep.
     fn take_over(&self, lock: &RunLock, hung: Option<Hung>) -> Result<(), PmsetError> {
         let restored = self.restore(lock);
         if let Some(hung) = hung {
@@ -104,7 +104,6 @@ impl Switch<'_> {
         restored
     }
 
-    /// Re-enables sleep like [`restore`](Self::restore), and tries once more if that fails.
     pub(super) fn restore_twice(&self, lock: &RunLock) -> Result<(), PmsetError> {
         self.restore(lock).or_else(|first| {
             self.restore(lock)
@@ -135,7 +134,6 @@ pub(super) struct Guard {
 }
 
 impl Guard {
-    /// Disables sleep through a guard. If the guard doesn't confirm it, re-enables sleep.
     pub(super) fn disable(lock: &RunLock, switch: &Switch<'_>) -> Result<Self, PmsetError> {
         match Self::start(lock, switch)?.wait_disabled(switch, command::TIMEOUT) {
             Ok(guard) => Ok(guard),
@@ -172,8 +170,8 @@ impl Guard {
             .map_err(|retry| PmsetError::retry_failed(first, retry))
     }
 
-    /// Starts the guard, which turns `switch` on. `lock` becomes the guard's stdout, so the guard
-    /// and each `switch` command it runs hold the lock until the guard turns `switch` off.
+    /// `lock` becomes the guard's stdout, so the guard and each `switch` command it runs hold the
+    /// lock until the guard turns `switch` off.
     fn start(lock: &RunLock, switch: &Switch<'_>) -> Result<Self, PmsetError> {
         let lock = lock.share().map_err(PmsetError::Guard)?;
         let (socket, stdin) = UnixStream::pair().map_err(PmsetError::Guard)?;

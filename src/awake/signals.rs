@@ -40,7 +40,6 @@ pub(crate) struct StopSignals {
     socket: UnixStream,
 }
 
-/// What ended [`StopSignals::wait`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wake {
     Signal,
@@ -61,8 +60,7 @@ impl StopSignals {
         Ok(Self { socket })
     }
 
-    /// Waits up to `timeout` for a stop signal, or for `other` to become readable. A signal wins
-    /// if both happen.
+    /// A signal wins if `other` is readable too.
     pub(crate) fn wait(
         &self,
         other: Option<BorrowedFd<'_>>,

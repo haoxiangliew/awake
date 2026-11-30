@@ -7,9 +7,9 @@ use crate::power::{InvalidPercent, Percent};
 
 /// Keep the computer awake, even with the lid closed, until Ctrl-C, a time limit, or a low battery.
 ///
-/// awake stops on Ctrl-C, Ctrl-\, Ctrl-Z, SIGTTIN, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 and SIGALRM,
-/// when a limit is reached, or when the computer gets too hot, and re-enables sleep. It checks the
-/// power source and heat every 30 seconds.
+/// awake stops and re-enables sleep on Ctrl-C, Ctrl-\, Ctrl-Z, SIGTTIN, SIGTERM, SIGHUP, SIGUSR1,
+/// SIGUSR2 or SIGALRM. It also stops when a limit is reached, when the computer stays too hot for
+/// longer than --hot, or when it overheats. It checks the power source and heat every 30 seconds.
 ///
 /// Closing the terminal stops awake, even under nohup. To keep it running, start it in tmux or
 /// screen.
@@ -47,12 +47,25 @@ struct Cli {
     // `None` for `off`.
     unplugged: ::std::option::Option<Duration>,
 
-    /// Keep running when the computer gets too hot.
+    /// Stop after the computer has been too hot for this long. Overheating stops awake at once.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "5m",
+        value_parser = parse_duration,
+        conflicts_with = "ignore_heat"
+    )]
+    hot: Duration,
+
+    /// Keep running when the computer gets too hot or overheats.
     #[arg(long)]
     ignore_heat: bool,
 
     /// Re-enable sleep after awake was killed. Only macOS needs it.
-    #[arg(long, conflicts_with_all = ["min_battery", "timeout", "unplugged", "ignore_heat"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["min_battery", "timeout", "unplugged", "hot", "ignore_heat"]
+    )]
     restore: bool,
 }
 
@@ -70,14 +83,12 @@ pub(crate) struct Awake {
     pub(crate) timeout: Option<Duration>,
     /// Longer than zero, or `None` for `off`.
     pub(crate) unplugged: Option<Duration>,
+    /// Longer than zero.
+    pub(crate) hot: Duration,
     pub(crate) ignore_heat: bool,
 }
 
-/// Parses and checks `args`, the first of which is the program name.
-///
-/// # Errors
-///
-/// A [`clap::Error`] for bad arguments, or for `--help` and `--version`.
+/// The first of `args` is the program name. `--help` and `--version` are errors too.
 pub(crate) fn parse<I, T>(args: I) -> Result<Run, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -91,6 +102,7 @@ where
         min_battery: cli.min_battery,
         timeout: cli.timeout,
         unplugged: cli.unplugged,
+        hot: cli.hot,
         ignore_heat: cli.ignore_heat,
     }))
 }
@@ -143,6 +155,7 @@ mod tests {
             min_battery: percent(min_battery)?,
             timeout,
             unplugged: Some(Duration::from_mins(30)),
+            hot: Duration::from_mins(5),
             ignore_heat: false,
         }))
     }
@@ -153,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_a_battery_and_an_unplugged_limit() -> anyhow::Result<()> {
+    fn defaults_to_a_battery_an_unplugged_and_a_hot_limit() -> anyhow::Result<()> {
         assert_eq!(parse_ok(&[])?, awake(20, None)?);
         Ok(())
     }
@@ -185,6 +198,9 @@ mod tests {
             &["-u", "0s"],
             &["-u", "90"],
             &["-u", "never"],
+            &["--hot", "0s"],
+            &["--hot", "90"],
+            &["--hot", "off"],
         ] {
             let err = parse_err(args)?;
             assert_eq!(err.kind(), ErrorKind::ValueValidation, "{args:?}");
@@ -199,6 +215,7 @@ mod tests {
             min_battery: percent(20)?,
             timeout: None,
             unplugged: Some(Duration::from_hours(1)),
+            hot: Duration::from_mins(5),
             ignore_heat: false,
         });
         assert_eq!(parse_ok(&["--unplugged", "1h"])?, expected);
@@ -207,6 +224,7 @@ mod tests {
             min_battery: percent(20)?,
             timeout: None,
             unplugged: None,
+            hot: Duration::from_mins(5),
             ignore_heat: false,
         });
         assert_eq!(parse_ok(&["-u", "off"])?, off);
@@ -222,7 +240,21 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         let err = parse_err(&["--restore", "-u", "1h"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        let err = parse_err(&["--restore", "--hot", "10m"])?;
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         let err = parse_err(&["--restore", "--ignore-heat"])?;
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hot_limit() -> anyhow::Result<()> {
+        let Run::Awake(awake) = parse_ok(&["--hot", "10m"])? else {
+            anyhow::bail!("expected Run::Awake");
+        };
+        assert_eq!(awake.hot, Duration::from_mins(10));
+        // Nothing would count the time if heat doesn't stop awake.
+        let err = parse_err(&["--hot", "10m", "--ignore-heat"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         Ok(())
     }

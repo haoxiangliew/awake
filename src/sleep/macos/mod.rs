@@ -89,8 +89,6 @@ impl PmsetError {
         }
     }
 
-    /// Returns `first` after awake tried to re-enable sleep because of it, or both errors if that
-    /// failed too.
     fn after_restore(first: Self, restore: Result<(), Self>) -> Self {
         match restore {
             Ok(()) => first,
@@ -99,7 +97,6 @@ impl PmsetError {
     }
 }
 
-/// Why `pmset -g` output doesn't make sense.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(crate) enum ParseError {
     #[error("no \"System-wide power settings\" line")]
@@ -109,7 +106,7 @@ pub(crate) enum ParseError {
     SleepDisabled(String),
 }
 
-/// Turns `disablesleep` off, unless another awake is running. Needs root.
+/// Fails if another awake is running.
 pub(crate) fn restore() -> Result<(), PmsetError> {
     PMSET_SWITCH.restore(&RunLock::acquire()?)
 }
@@ -118,8 +115,8 @@ fn is_sleep_disabled() -> Result<bool, PmsetError> {
     parse_sleep_disabled(&pmset::run(&[SETTINGS])?).map_err(PmsetError::Parse)
 }
 
-/// Checks that sleep is enabled. Call it while holding [`LOCK`], so another awake can't disable
-/// sleep between the restore and the check.
+/// Call it while holding [`LOCK`], so another awake can't disable sleep between the restore and the
+/// check.
 fn check_enabled() -> Result<(), PmsetError> {
     if is_sleep_disabled()? {
         Err(PmsetError::StillDisabled)
@@ -128,8 +125,8 @@ fn check_enabled() -> Result<(), PmsetError> {
     }
 }
 
-/// System sleep stays disabled while this lives. Dropping it re-enables sleep and reports a
-/// failure on stderr. Call [`restore`](Self::restore) to handle the failure instead.
+/// Dropping it reports a failed restore on stderr. Call [`restore`](Self::restore) to handle the
+/// failure instead.
 #[derive(Debug)]
 #[must_use = "sleep is re-enabled as soon as this is dropped"]
 pub(crate) struct SleepDisabled {
@@ -151,7 +148,6 @@ enum Restorer {
 }
 
 impl SleepDisabled {
-    /// Turns `disablesleep` on and checks that it took. Needs root.
     pub(crate) fn new() -> Result<Self, PmsetError> {
         let lock = RunLock::acquire()?;
         let was_disabled = is_sleep_disabled()?;

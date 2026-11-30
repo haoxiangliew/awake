@@ -63,7 +63,7 @@ pub(crate) enum InhibitError {
     Io(#[source] io::Error),
 }
 
-/// Why [`Inhibitor::release`] failed. The lock is gone either way, because the pipe is closed.
+/// The lock is gone either way, because the pipe is closed.
 #[derive(Debug, Error)]
 pub(crate) enum ReleaseError {
     /// The lock ended before awake released it, and [`Inhibitor::check`] didn't report it.
@@ -80,8 +80,7 @@ pub(crate) enum ReleaseError {
     TimedOut(Duration),
 }
 
-/// A started `systemd-inhibit` that logind hasn't answered yet. Dropping it kills
-/// `systemd-inhibit`.
+/// A started `systemd-inhibit` that logind hasn't answered yet.
 #[derive(Debug)]
 #[must_use = "the lock request is cancelled as soon as this is dropped"]
 pub(crate) struct Pending {
@@ -125,8 +124,7 @@ impl Pending {
         })
     }
 
-    /// Reads logind's answer. This blocks until the answer arrives, so wait until
-    /// [`as_fd`](AsFd::as_fd) is readable first.
+    /// Blocks until logind answers, so wait until [`as_fd`](AsFd::as_fd) is readable first.
     pub(crate) fn finish(self) -> Result<Inhibitor, InhibitError> {
         self.finish_within(command::TIMEOUT)
     }
@@ -155,7 +153,6 @@ impl AsFd for Pending {
     }
 }
 
-/// Sleep stays blocked while this lives. Dropping it releases the lock.
 #[derive(Debug)]
 #[must_use = "sleep is unblocked as soon as this is dropped"]
 pub(crate) struct Inhibitor {
@@ -170,7 +167,6 @@ pub(crate) struct Inhibitor {
 }
 
 impl Inhibitor {
-    /// Asks logind for the lock. [`Pending::finish`] returns the lock once logind grants it.
     pub(crate) fn start() -> Result<Pending, InhibitError> {
         Pending::spawn(Command::new(PROGRAM))
     }
@@ -199,8 +195,8 @@ impl Inhibitor {
         }
     }
 
-    /// Closes the pipe, which releases the lock, and waits up to `timeout` for `systemd-inhibit`
-    /// to end. If it doesn't, kills it and returns `None`.
+    /// Closes the pipe, which releases the lock. `None` if `systemd-inhibit` didn't end within
+    /// `timeout`, so awake killed it.
     fn end(&mut self, timeout: Duration) -> io::Result<Option<(ExitStatus, Stderr)>> {
         drop(self.stdin.take());
         let ended = Stderr::wait_until(&mut self.child, Instant::now() + timeout);

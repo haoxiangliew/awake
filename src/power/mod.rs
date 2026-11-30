@@ -1,5 +1,3 @@
-//! Battery charge, power source, heat, and the check against `--min-battery`.
-
 pub(crate) mod linux;
 pub(crate) mod macos;
 
@@ -29,14 +27,27 @@ pub(crate) fn status(platform: Platform) -> Result<PowerStatus, PowerError> {
     }
 }
 
-/// How hot the computer is, by the system's own limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Heat {
-    Normal,
-    /// The system slows the computer down to cool it.
-    Hot,
-    /// The system reports no thermal limits.
-    Unknown,
+/// How hot the computer is, by the system's own limits. A field is `None` if the system doesn't
+/// report that limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Heat {
+    /// Whether the system slows the computer down to cool it. Common under load, or with the lid
+    /// closed.
+    pub(crate) hot: Option<bool>,
+    /// Whether slowing the computer down isn't enough, so the system may soon force it to sleep or
+    /// shut down.
+    pub(crate) overheating: Option<bool>,
+}
+
+impl Heat {
+    /// The heat of two sources together. A limit counts if either source reports it, and is
+    /// reached if either source reached it.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        Self {
+            hot: self.hot.max(other.hot),
+            overheating: self.overheating.max(other.overheating),
+        }
+    }
 }
 
 pub(crate) fn heat(platform: Platform) -> Result<Heat, PowerError> {
@@ -93,7 +104,6 @@ impl FromStr for Percent {
     }
 }
 
-/// Where the computer draws its power from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     Ac,
@@ -110,7 +120,6 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    /// Whether the internal battery may be draining.
     pub(crate) fn may_drain(self) -> bool {
         match self {
             Self::WeakCharger | Self::Battery | Self::Unknown => true,
@@ -140,7 +149,6 @@ pub(crate) struct PowerStatus {
 }
 
 impl PowerStatus {
-    /// The battery charge, if the battery may be draining and the charge is below `min`.
     pub(crate) fn below(self, min: Percent) -> Option<Percent> {
         self.battery
             .filter(|&charge| self.source.may_drain() && charge < min)
@@ -159,6 +167,11 @@ impl fmt::Display for PowerStatus {
 #[cfg(test)]
 pub(crate) fn percent(value: u8) -> anyhow::Result<Percent> {
     Percent::new(value).ok_or_else(|| anyhow::anyhow!("{value} is out of range"))
+}
+
+#[cfg(test)]
+pub(crate) fn heat_of(hot: Option<bool>, overheating: Option<bool>) -> Heat {
+    Heat { hot, overheating }
 }
 
 #[cfg(test)]

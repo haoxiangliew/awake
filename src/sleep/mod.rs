@@ -39,8 +39,7 @@ pub(crate) enum ReleaseError {
     Inhibit(linux::ReleaseError),
 }
 
-/// Finds the lid on a Mac, where awake turns the display off while it is closed. This takes a
-/// moment, so awake does it before its last check for a stop.
+/// Finding the lid takes a moment, so awake does it before its last check for a stop.
 pub(crate) fn find_lid(platform: Platform) -> Result<Option<Lid>, LidError> {
     match platform {
         Platform::MacOs => Lid::find(),
@@ -48,7 +47,7 @@ pub(crate) fn find_lid(platform: Platform) -> Result<Option<Lid>, LidError> {
     }
 }
 
-/// Starts blocking sleep. macOS blocks it at once. On Linux, logind answers later.
+/// macOS blocks sleep at once. On Linux, logind answers later.
 pub(crate) fn block(platform: Platform) -> Result<Blocking, SleepError> {
     match platform {
         Platform::MacOs => Ok(Blocking::Blocked(SleepBlock::Pmset(SleepDisabled::new()?))),
@@ -62,7 +61,6 @@ pub(crate) enum Blocking {
     Pending(Pending),
 }
 
-/// Sleep stays blocked while this lives. Dropping it unblocks sleep.
 #[derive(Debug)]
 #[must_use = "sleep is unblocked as soon as this is dropped"]
 pub(crate) enum SleepBlock {
@@ -80,8 +78,7 @@ impl SleepBlock {
         }
     }
 
-    /// Checks that sleep is still blocked. [`SleepError::is_lost`] tells whether it isn't, or
-    /// whether the check itself failed.
+    /// [`SleepError::is_lost`] tells a lost block from a failed check.
     pub(crate) fn check(&mut self) -> Result<(), SleepError> {
         match self {
             Self::Pmset(disabled) => Ok(disabled.check()?),

@@ -38,7 +38,6 @@ pub(crate) enum LidError {
     Displays,
 }
 
-/// What awake last saw of the lid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
     Open,
@@ -49,7 +48,6 @@ enum Seen {
     Off(Instant),
 }
 
-/// Turns the display off while the lid is closed and no external display is in use.
 #[derive(Debug)]
 pub(crate) struct Lid {
     seen: Seen,
@@ -66,8 +64,8 @@ impl Lid {
         Ok(Some(Self { seen: Seen::Open }))
     }
 
-    /// Turns the display off if the lid is closed and no external display is in use. Does it once
-    /// each time the lid closes or the external display goes away. Returns whether it did.
+    /// Turns the display off once each time the lid closes or the external display goes away.
+    /// Returns whether it did.
     pub(crate) fn watch(&mut self) -> Result<bool, LidError> {
         let closed = is_closed()?.ok_or(LidError::NoState)?;
         let now = Instant::now();
@@ -165,7 +163,7 @@ fn parse_external(output: &str) -> Result<bool, LidError> {
     Ok(external)
 }
 
-/// Whether `display` is on. Some Macs also list each empty connector as a display.
+/// Some Macs also list each empty connector as a display.
 fn is_in_use(display: &Map<String, Value>) -> Result<bool, LidError> {
     Ok(
         text(display, "spdisplays_status")? != Some("spdisplays_not_connected")
@@ -181,7 +179,6 @@ fn is_built_in(display: &Map<String, Value>) -> Result<bool, LidError> {
     )
 }
 
-/// The text of `display`'s `key` field, or `None` if it has no such field.
 fn text<'a>(display: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, LidError> {
     display
         .get(key)

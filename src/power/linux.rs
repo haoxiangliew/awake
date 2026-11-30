@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io;
-use std::iter;
 use std::num::ParseIntError;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -73,7 +72,7 @@ fn power_status_in(root: &Path) -> Result<PowerStatus, SysfsError> {
     supplies.status()
 }
 
-/// The paths in the sysfs directory at `root`. Empty if the kernel has no such directory.
+/// Empty if the kernel has no directory at `root`.
 fn entries(root: &Path) -> Result<Vec<PathBuf>, SysfsError> {
     let read_error = |source| SysfsError::Read {
         path: root.to_owned(),
@@ -156,7 +155,7 @@ fn read_charge(dir: &Path, size: Option<Size>) -> Result<Option<Percent>, SysfsE
     Ok(read_number(&dir.join(now))?.and_then(|now| Percent::from_ratio(now, size.value)))
 }
 
-/// Reads `online`. The kernel uses 2 for a programmable USB-PD supply that is online.
+/// The kernel uses 2 for a programmable USB-PD supply that is online.
 fn read_online(dir: &Path) -> Result<Option<bool>, SysfsError> {
     let path = dir.join("online");
     match read(&path)?.as_deref() {
@@ -176,10 +175,14 @@ pub(crate) fn heat() -> Result<Heat, SysfsError> {
     heat_in(Path::new(THERMAL), Path::new(HWMON))
 }
 
-/// Reads `hwmon` only if no zone in `thermal` is hot.
+/// Reads `hwmon` only if no zone in `thermal` is hot or overheating. The controller's limits say
+/// at most that the computer is hot, so they can't change what awake does then.
 fn heat_in(thermal: &Path, hwmon: &Path) -> Result<Heat, SysfsError> {
-    let zones = iter::once_with(|| zones_heat(thermal));
-    hottest(zones.chain(iter::once_with(|| ec_heat(hwmon))))
+    let zones = zones_heat(thermal)?;
+    if zones.hot == Some(true) || zones.overheating == Some(true) {
+        return Ok(zones);
+    }
+    Ok(zones.merge(ec_heat(hwmon)?))
 }
 
 fn zones_heat(root: &Path) -> Result<Heat, SysfsError> {
@@ -190,43 +193,34 @@ fn ec_heat(root: &Path) -> Result<Heat, SysfsError> {
     hottest(entries(root)?.iter().map(|dir| chip_heat(dir)))
 }
 
+/// Reads all of `heats`, so the limits it finds don't depend on how hot the computer is.
 fn hottest(heats: impl IntoIterator<Item = Result<Heat, SysfsError>>) -> Result<Heat, SysfsError> {
-    let mut hottest = Heat::Unknown;
-    for heat in heats {
-        match heat? {
-            Heat::Hot => return Ok(Heat::Hot),
-            Heat::Normal => hottest = Heat::Normal,
-            Heat::Unknown => {}
-        }
-    }
-    Ok(hottest)
+    heats
+        .into_iter()
+        .try_fold(Heat::default(), |hottest, heat| Ok(hottest.merge(heat?)))
 }
 
-fn heat_at(temp: i64, limit: i64) -> Heat {
-    if temp >= limit {
-        Heat::Hot
-    } else {
-        Heat::Normal
-    }
-}
-
-/// Unknown unless the hwmon chip at `dir` is a ChromeOS-style embedded controller. Other chips'
-/// thresholds may only raise an alarm.
+/// No limits unless the hwmon chip at `dir` is a ChromeOS-style embedded controller. Other chips'
+/// thresholds may only raise an alarm. This reads no overheating limit from the controller.
 ///
 /// The controller can't read a sensor without power, so this fails only if no sensor with a limit
 /// has a reading.
 fn chip_heat(dir: &Path) -> Result<Heat, SysfsError> {
     if read(&dir.join("name"))?.as_deref() != Some("cros_ec") {
-        return Ok(Heat::Unknown);
+        return Ok(Heat::default());
     }
     let limits = sensor_limits(dir)?;
-    let heat = hottest(limits.iter().map(|(input, limit)| {
-        Ok(read_number::<i64>(input)?.map_or(Heat::Unknown, |temp| heat_at(temp, *limit)))
-    }))?;
-    if heat == Heat::Unknown && !limits.is_empty() {
+    let mut hot: Option<bool> = None;
+    for (input, limit) in &limits {
+        hot = hot.max(read_number::<i64>(input)?.map(|temp| temp >= *limit));
+    }
+    if hot.is_none() && !limits.is_empty() {
         return Err(SysfsError::NoEcTemp(dir.to_owned()));
     }
-    Ok(heat)
+    Ok(Heat {
+        hot,
+        overheating: None,
+    })
 }
 
 /// The `tempN_input` path and [`sensor_limit`] of each sensor that has a limit.
@@ -261,65 +255,100 @@ fn sensor_limit(chip: &Path, sensor: &str) -> Result<Option<i64>, SysfsError> {
     Ok(None)
 }
 
-/// Compares the `temp` of the thermal zone at `dir` with its [`passive_limit`]. Unknown if `dir`
-/// isn't an enabled zone with a limit.
+/// Compares the `temp` of the thermal zone at `dir` with its [`passive_limit`], where it is hot,
+/// and with its danger limit, where it is overheating. No limits if `dir` isn't an enabled zone
+/// with one.
+///
+/// The danger limit is the lowest `hot` or `critical` trip point. The kernel shuts the computer
+/// down at `critical`, and some drivers act at `hot`. It doesn't say when the computer is slowed
+/// down, and it can be far out of reach, such as 170 °C on a Framework laptop, so it mustn't make
+/// awake say that it stops when too hot.
 fn zone_heat(dir: &Path) -> Result<Heat, SysfsError> {
     let is_zone = dir
         .file_name()
         .is_some_and(|name| name.to_string_lossy().starts_with("thermal_zone"));
     if !is_zone || read(&dir.join("mode"))?.as_deref() == Some("disabled") {
-        return Ok(Heat::Unknown);
+        return Ok(Heat::default());
     }
-    let Some(limit) = passive_limit(dir)? else {
-        return Ok(Heat::Unknown);
-    };
+    let trips = trips(dir)?;
+    let passive = passive_limit(dir, &trips.passive)?;
+    let danger = lowest_trip(dir, &trips.danger)?;
+    if passive.is_none() && danger.is_none() {
+        return Ok(Heat::default());
+    }
     let temp =
         read_number::<i64>(&dir.join("temp"))?.ok_or_else(|| SysfsError::NoTemp(dir.to_owned()))?;
-    Ok(heat_at(temp, limit))
+    Ok(Heat {
+        hot: passive.map(|limit| temp >= limit),
+        overheating: danger.map(|limit| temp >= limit),
+    })
 }
 
-/// The lowest `passive` trip point of `zone` that is a limit, in thousandths of a degree Celsius.
+/// The [`lowest_trip`] of the `passive` trip points of `zone` that are limits.
 ///
 /// In a zone with cooling devices, a trip point is a limit if one is bound to it, because the
 /// kernel slows the computer down there. Without cooling devices, firmware or thermald manages the
 /// zone, and a trip point is a limit if user space can't set it. One that user space can set only
 /// sends a notification, as on `x86_pkg_temp`, where thermald sets it just above the current
 /// temperature.
-///
-/// Skips a limit at or below 0, which drivers report when they have none.
-fn passive_limit(zone: &Path) -> Result<Option<i64>, SysfsError> {
-    let passive = passive_trips(zone)?;
+fn passive_limit(zone: &Path, passive: &[u32]) -> Result<Option<i64>, SysfsError> {
     if passive.is_empty() {
         return Ok(None);
     }
     let cooled = cooled_trips(zone)?;
-    let mut limit: Option<i64> = None;
-    for trip in passive {
-        let path = zone.join(format!("trip_point_{trip}_temp"));
+    let mut limits = Vec::new();
+    for &trip in passive {
         let is_limit = if cooled.is_empty() {
-            !is_writable(&path)?
+            !is_writable(&trip_temp_path(zone, trip))?
         } else {
             cooled.contains(&trip)
         };
-        if !is_limit {
-            continue;
-        }
-        let temp = read_number::<i64>(&path)?.ok_or(SysfsError::NoTripTemp(path))?;
-        if temp > 0 {
-            limit = Some(limit.map_or(temp, |limit| limit.min(temp)));
+        if is_limit {
+            limits.push(trip);
         }
     }
-    Ok(limit)
+    lowest_trip(zone, &limits)
 }
 
-fn passive_trips(zone: &Path) -> Result<Vec<u32>, SysfsError> {
-    let mut trips = Vec::new();
+/// The lowest temperature of the trip points `trips` of `zone`, in thousandths of a degree
+/// Celsius.
+///
+/// Skips a temperature at or below 0, which drivers report for a trip point that isn't set. Fails
+/// if a trip point has no temperature at all.
+fn lowest_trip(zone: &Path, trips: &[u32]) -> Result<Option<i64>, SysfsError> {
+    let mut lowest: Option<i64> = None;
+    for &trip in trips {
+        let path = trip_temp_path(zone, trip);
+        let temp = read_number::<i64>(&path)?.ok_or(SysfsError::NoTripTemp(path))?;
+        if temp > 0 {
+            lowest = Some(lowest.map_or(temp, |lowest| lowest.min(temp)));
+        }
+    }
+    Ok(lowest)
+}
+
+fn trip_temp_path(zone: &Path, trip: u32) -> PathBuf {
+    zone.join(format!("trip_point_{trip}_temp"))
+}
+
+/// The numbers of a zone's trip points, by type.
+#[derive(Debug, Default)]
+struct Trips {
+    passive: Vec<u32>,
+    /// The `hot` and `critical` trip points.
+    danger: Vec<u32>,
+}
+
+fn trips(zone: &Path) -> Result<Trips, SysfsError> {
+    let mut trips = Trips::default();
     for trip in 0_u32.. {
         let Some(kind) = read(&zone.join(format!("trip_point_{trip}_type")))? else {
             break;
         };
-        if kind == "passive" {
-            trips.push(trip);
+        match kind.as_str() {
+            "passive" => trips.passive.push(trip),
+            "hot" | "critical" => trips.danger.push(trip),
+            _ => {}
         }
     }
     Ok(trips)
@@ -365,7 +394,7 @@ fn read_number<T: FromStr<Err = ParseIntError>>(path: &Path) -> Result<Option<T>
         })
 }
 
-/// Reads a sysfs attribute without its trailing newline. `None` if the supply doesn't have it.
+/// `None` if the attribute at `path` [`is_missing`].
 fn read(path: &Path) -> Result<Option<String>, SysfsError> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(Some(value.trim().to_owned())),
@@ -494,7 +523,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::power::percent;
+    use crate::power::{heat_of, percent};
 
     /// A fake sysfs class with `dirs` of `(name, [(attribute, value)])`.
     fn sysfs(dirs: &[(&str, &[(&str, &str)])]) -> anyhow::Result<TempDir> {
@@ -723,11 +752,81 @@ mod tests {
                 ("trip_point_2_temp", "90000"),
             ]
         };
-        for (temp, heat) in [("60000", Heat::Normal), ("90000", Heat::Hot)] {
+        for (temp, heat) in [
+            ("60000", heat_of(Some(false), Some(false))),
+            ("90000", heat_of(Some(true), Some(false))),
+            ("105000", heat_of(Some(true), Some(true))),
+        ] {
             let root = sysfs(&[("thermal_zone0", &zone(temp)), ("cooling_device0", &[])])?;
             fix_trips(&root)?;
             assert_eq!(zones_heat(root.path())?, heat, "{temp}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_lowest_danger_trip_point_means_overheating() -> anyhow::Result<()> {
+        let zone = |temp| {
+            [
+                ("temp", temp),
+                ("trip_point_0_type", "passive"),
+                ("trip_point_0_temp", "90000"),
+                ("trip_point_1_type", "critical"),
+                ("trip_point_1_temp", "110000"),
+                ("trip_point_2_type", "hot"),
+                ("trip_point_2_temp", "100000"),
+                // Unset, so it doesn't count.
+                ("trip_point_3_type", "hot"),
+                ("trip_point_3_temp", "0"),
+            ]
+        };
+        for (temp, heat) in [
+            ("99000", heat_of(Some(true), Some(false))),
+            ("100000", heat_of(Some(true), Some(true))),
+        ] {
+            let root = sysfs(&[("thermal_zone0", &zone(temp))])?;
+            fix_trips(&root)?;
+            assert_eq!(zones_heat(root.path())?, heat, "{temp}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_hottest_zone_wins() -> anyhow::Result<()> {
+        let zone = |temp| {
+            [
+                ("temp", temp),
+                ("trip_point_0_type", "passive"),
+                ("trip_point_0_temp", "90000"),
+                ("trip_point_1_type", "critical"),
+                ("trip_point_1_temp", "100000"),
+            ]
+        };
+        let root = sysfs(&[
+            ("thermal_zone0", &zone("60000")),
+            ("thermal_zone1", &zone("100000")),
+            ("thermal_zone2", &zone("95000")),
+        ])?;
+        fix_trips(&root)?;
+        assert_eq!(zones_heat(root.path())?, heat_of(Some(true), Some(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_hottest_doesnt_depend_on_the_order() -> anyhow::Result<()> {
+        let hot = heat_of(Some(true), Some(false));
+        let overheating = heat_of(Some(true), Some(true));
+        for heats in [[hot, overheating], [overheating, hot]] {
+            assert_eq!(hottest(heats.map(Ok))?, overheating, "{heats:?}");
+        }
+        // Each source adds the limits it reports.
+        let controller = heat_of(Some(false), None);
+        let zone = heat_of(None, Some(false));
+        for heats in [[controller, zone], [zone, controller]] {
+            let both = heat_of(Some(false), Some(false));
+            assert_eq!(hottest(heats.map(Ok))?, both, "{heats:?}");
+        }
+        assert_eq!(hottest([])?, Heat::default());
         Ok(())
     }
 
@@ -743,7 +842,7 @@ mod tests {
                 ("trip_point_0_temp", "55000"),
             ],
         )])?;
-        assert_eq!(zones_heat(root.path())?, Heat::Unknown);
+        assert_eq!(zones_heat(root.path())?, Heat::default());
         Ok(())
     }
 
@@ -762,12 +861,13 @@ mod tests {
                 ("cdev1_trip_point", "-1"),
             ]
         };
-        for (temp, heat) in [("60000", Heat::Normal), ("85000", Heat::Hot)] {
+        for (temp, hot) in [("60000", false), ("85000", true)] {
             for fixed in [false, true] {
                 let root = sysfs(&[("thermal_zone0", &zone(temp))])?;
                 if fixed {
                     fix_trips(&root)?;
                 }
+                let heat = heat_of(Some(hot), None);
                 assert_eq!(zones_heat(root.path())?, heat, "{temp}, fixed: {fixed}");
             }
         }
@@ -776,31 +876,58 @@ mod tests {
 
     #[test]
     fn a_limit_needs_a_temperature() -> anyhow::Result<()> {
-        let root = sysfs(&[(
-            "thermal_zone0",
-            &[("temp", "60000"), ("trip_point_0_type", "passive")],
-        )])?;
-        assert!(matches!(
-            zones_heat(root.path()),
-            Err(SysfsError::NoTripTemp(path)) if path.ends_with("trip_point_0_temp")
-        ));
+        for kind in ["passive", "hot", "critical"] {
+            let root = sysfs(&[(
+                "thermal_zone0",
+                &[("temp", "60000"), ("trip_point_0_type", kind)],
+            )])?;
+            assert!(
+                matches!(
+                    zones_heat(root.path()),
+                    Err(SysfsError::NoTripTemp(path)) if path.ends_with("trip_point_0_temp")
+                ),
+                "{kind}"
+            );
+        }
         Ok(())
     }
 
     #[test]
     fn a_zone_with_a_limit_needs_a_temperature() -> anyhow::Result<()> {
-        let root = sysfs(&[(
-            "thermal_zone0",
-            &[
-                ("trip_point_0_type", "passive"),
-                ("trip_point_0_temp", "95000"),
-            ],
-        )])?;
-        fix_trips(&root)?;
-        assert!(matches!(
-            zones_heat(root.path()),
-            Err(SysfsError::NoTemp(zone)) if zone.ends_with("thermal_zone0")
-        ));
+        for kind in ["passive", "critical"] {
+            let root = sysfs(&[(
+                "thermal_zone0",
+                &[("trip_point_0_type", kind), ("trip_point_0_temp", "95000")],
+            )])?;
+            fix_trips(&root)?;
+            assert!(
+                matches!(
+                    zones_heat(root.path()),
+                    Err(SysfsError::NoTemp(zone)) if zone.ends_with("thermal_zone0")
+                ),
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_danger_trip_point_needs_no_passive_limit() -> anyhow::Result<()> {
+        for kind in ["hot", "critical"] {
+            for (temp, overheating) in [("94000", false), ("95000", true)] {
+                let root = sysfs(&[(
+                    "thermal_zone0",
+                    &[
+                        ("temp", temp),
+                        ("trip_point_0_type", kind),
+                        ("trip_point_0_temp", "95000"),
+                    ],
+                )])?;
+                fix_trips(&root)?;
+                let heat = heat_of(None, Some(overheating));
+                assert_eq!(zones_heat(root.path())?, heat, "{kind} at {temp}");
+            }
+        }
         Ok(())
     }
 
@@ -812,7 +939,9 @@ mod tests {
                 &[
                     ("temp", "99000"),
                     ("trip_point_0_type", "critical"),
-                    ("trip_point_0_temp", "95000"),
+                    ("trip_point_0_temp", "0"),
+                    ("trip_point_1_type", "active"),
+                    ("trip_point_1_temp", "50000"),
                 ],
             ),
             (
@@ -834,8 +963,8 @@ mod tests {
             ),
         ])?;
         fix_trips(&root)?;
-        assert_eq!(zones_heat(root.path())?, Heat::Unknown);
-        assert_eq!(zones_heat(&root.path().join("missing"))?, Heat::Unknown);
+        assert_eq!(zones_heat(root.path())?, Heat::default());
+        assert_eq!(zones_heat(&root.path().join("missing"))?, Heat::default());
         Ok(())
     }
 
@@ -853,9 +982,9 @@ mod tests {
 
     #[test]
     fn heat_from_the_embedded_controller() -> anyhow::Result<()> {
-        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+        for (cpu, hot) in [("60000", false), ("108000", true)] {
             let root = sysfs(&[("hwmon0", &[("name", "ACAD")]), ("hwmon1", &cros_ec(cpu))])?;
-            assert_eq!(ec_heat(root.path())?, heat, "{cpu}");
+            assert_eq!(ec_heat(root.path())?, heat_of(Some(hot), None), "{cpu}");
         }
         Ok(())
     }
@@ -863,7 +992,7 @@ mod tests {
     #[test]
     fn without_a_max_the_embedded_controller_s_limit_is_crit() -> anyhow::Result<()> {
         // A Hatch board sets no `max`.
-        for (temp, heat) in [("60000", Heat::Normal), ("75000", Heat::Hot)] {
+        for (temp, hot) in [("60000", false), ("75000", true)] {
             let root = sysfs(&[(
                 "hwmon0",
                 &[
@@ -874,7 +1003,7 @@ mod tests {
                     ("temp1_emergency", "80000"),
                 ],
             )])?;
-            assert_eq!(ec_heat(root.path())?, heat, "{temp}");
+            assert_eq!(ec_heat(root.path())?, heat_of(Some(hot), None), "{temp}");
         }
         Ok(())
     }
@@ -892,11 +1021,19 @@ mod tests {
             ],
         )])?;
         let missing = zones.path().join("missing");
-        assert_eq!(heat_in(zones.path(), &missing)?, Heat::Unknown);
-        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+        // Without the controller's limits, awake can only tell that the laptop isn't overheating.
+        let zones_only = heat_of(None, Some(false));
+        assert_eq!(heat_in(zones.path(), &missing)?, zones_only);
+        for (cpu, hot) in [("60000", false), ("108000", true)] {
             let hwmon = sysfs(&[("hwmon0", &cros_ec(cpu))])?;
-            assert_eq!(heat_in(zones.path(), hwmon.path())?, heat, "{cpu}");
-            assert_eq!(heat_in(&missing, hwmon.path())?, heat, "{cpu}, no zones");
+            let both = heat_of(Some(hot), Some(false));
+            assert_eq!(heat_in(zones.path(), hwmon.path())?, both, "{cpu}");
+            let controller_only = heat_of(Some(hot), None);
+            assert_eq!(
+                heat_in(&missing, hwmon.path())?,
+                controller_only,
+                "{cpu}, no zones"
+            );
         }
         Ok(())
     }
@@ -914,7 +1051,23 @@ mod tests {
         let hwmon = tempfile::NamedTempFile::new()?;
         let hot = sysfs(&[("thermal_zone0", &zone("95000"))])?;
         fix_trips(&hot)?;
-        assert_eq!(heat_in(hot.path(), hwmon.path())?, Heat::Hot);
+        assert_eq!(
+            heat_in(hot.path(), hwmon.path())?,
+            heat_of(Some(true), None)
+        );
+        let overheating = sysfs(&[(
+            "thermal_zone0",
+            &[
+                ("temp", "105000"),
+                ("trip_point_0_type", "critical"),
+                ("trip_point_0_temp", "105000"),
+            ],
+        )])?;
+        fix_trips(&overheating)?;
+        assert_eq!(
+            heat_in(overheating.path(), hwmon.path())?,
+            heat_of(None, Some(true))
+        );
         let normal = sysfs(&[("thermal_zone0", &zone("60000"))])?;
         fix_trips(&normal)?;
         assert!(matches!(
@@ -935,8 +1088,8 @@ mod tests {
                 ("temp1_max", "55000"),
             ],
         )])?;
-        assert_eq!(ec_heat(root.path())?, Heat::Unknown);
-        assert_eq!(ec_heat(&root.path().join("missing"))?, Heat::Unknown);
+        assert_eq!(ec_heat(root.path())?, Heat::default());
+        assert_eq!(ec_heat(&root.path().join("missing"))?, Heat::default());
         Ok(())
     }
 
@@ -949,7 +1102,7 @@ mod tests {
         ] {
             let sensor = [("name", "cros_ec"), ("temp1_input", "99000")];
             let root = sysfs(&[("hwmon0", &[&sensor[..], thresholds].concat())])?;
-            assert_eq!(ec_heat(root.path())?, Heat::Unknown, "{thresholds:?}");
+            assert_eq!(ec_heat(root.path())?, Heat::default(), "{thresholds:?}");
         }
         Ok(())
     }
@@ -964,10 +1117,10 @@ mod tests {
 
     #[test]
     fn an_embedded_controller_sensor_without_a_reading_doesnt_count() -> anyhow::Result<()> {
-        for (cpu, heat) in [("60000", Heat::Normal), ("108000", Heat::Hot)] {
+        for (cpu, hot) in [("60000", false), ("108000", true)] {
             let root = sysfs(&[("hwmon0", &cros_ec(cpu))])?;
             add_unreadable_sensor(&root)?;
-            assert_eq!(ec_heat(root.path())?, heat, "{cpu}");
+            assert_eq!(ec_heat(root.path())?, heat_of(Some(hot), None), "{cpu}");
         }
         Ok(())
     }
@@ -994,9 +1147,9 @@ mod tests {
     fn only_the_embedded_controller_s_temperatures_count() -> anyhow::Result<()> {
         let fan = [("fan1_input", "9000"), ("fan1_max", "5000")];
         let root = sysfs(&[("hwmon0", &[&[("name", "cros_ec")][..], &fan].concat())])?;
-        assert_eq!(ec_heat(root.path())?, Heat::Unknown);
+        assert_eq!(ec_heat(root.path())?, Heat::default());
         let root = sysfs(&[("hwmon0", &[&cros_ec("60000")[..], &fan].concat())])?;
-        assert_eq!(ec_heat(root.path())?, Heat::Normal);
+        assert_eq!(ec_heat(root.path())?, heat_of(Some(false), None));
         Ok(())
     }
 
