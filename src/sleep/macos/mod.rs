@@ -18,9 +18,9 @@ use thiserror::Error;
 use self::guard::{Guard, Switch};
 pub(crate) use self::lid::{DisplayError, Lid};
 use self::lock::{LOCK, RunLock};
-use crate::Chain;
 use crate::system::command::{CommandError, Stderr};
 use crate::system::pmset::{self, PMSET};
+use crate::system::report::{self, Chain};
 
 const SETTINGS: &str = "-g";
 const PMSET_SWITCH: Switch<'static> = Switch {
@@ -31,7 +31,7 @@ const PMSET_SWITCH: Switch<'static> = Switch {
 };
 
 pub(crate) const RESTORE_HINT: &str =
-    "sleep may still be disabled. Run `sudo awake --restore` to retry";
+    "sleep may still be disabled · run `sudo awake --restore` to retry";
 
 #[derive(Debug, Error)]
 pub(crate) enum PmsetError {
@@ -203,8 +203,8 @@ impl SleepDisabled {
 impl Drop for SleepDisabled {
     fn drop(&mut self) {
         if let Err(err) = self.finish() {
-            crate::report_error(&err);
-            crate::report_hint(RESTORE_HINT);
+            report::report_error(&err);
+            report::report_hint(RESTORE_HINT);
         }
     }
 }

@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use humantime::format_duration;
 
 pub(crate) use self::error::Error;
-use self::signals::{StopSignals, Wake};
+use self::signals::{Signal, StopSignals, Wake};
 use crate::cli::Awake;
 use crate::power::{self, Heat, Percent, PowerStatus, Source};
 use crate::sleep::macos::Lid;
 use crate::sleep::{self, Blocking, SleepBlock, macos};
+use crate::system::report::{Tone, clock_in, report, report_error};
 use crate::system::{Platform, lid};
-use crate::{report, report_error};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -30,7 +30,7 @@ const COOL_LIMIT: Duration = Duration::from_mins(1);
 
 #[derive(Debug)]
 enum Stop {
-    Signal,
+    Signal(Signal),
     TimeUp,
     BatteryLow { charge: Percent, min: Percent },
     Unplugged(Duration),
@@ -41,20 +41,26 @@ enum Stop {
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Signal => f.write_str("stopped"),
+            Self::Signal(signal) => write!(f, "stopped by {signal}"),
             Self::TimeUp => f.write_str("time is up"),
-            Self::BatteryLow { charge, min } => write!(f, "battery at {charge}, below {min}"),
-            Self::Unplugged(limit) => write!(
-                f,
-                "unplugged with the lid closed for {}",
-                format_duration(*limit)
-            ),
-            Self::Hot(limit) => write!(
-                f,
-                "the computer was too hot for {}",
-                format_duration(*limit)
-            ),
-            Self::Overheating => f.write_str("the computer is overheating"),
+            Self::BatteryLow { charge, min } => write!(f, "battery {charge}, below {min}"),
+            Self::Unplugged(limit) => {
+                write!(f, "unplugged {}, lid closed", format_duration(*limit))
+            }
+            Self::Hot(limit) => write!(f, "too hot for {}", format_duration(*limit)),
+            Self::Overheating => f.write_str("overheating"),
+        }
+    }
+}
+
+impl Stop {
+    /// A stop that someone asked for is no alarm.
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Signal(_) | Self::TimeUp => Tone::Strong,
+            Self::BatteryLow { .. } | Self::Unplugged(_) | Self::Hot(_) | Self::Overheating => {
+                Tone::Alarm
+            }
         }
     }
 }
@@ -70,7 +76,6 @@ impl Spell {
         self.since.get().is_some()
     }
 
-    /// Starts the count at `now` unless it is running, and returns how long it has run.
     fn run(&self, now: Instant) -> Duration {
         let since = self.since.get().unwrap_or(now);
         self.since.set(Some(since));
@@ -134,6 +139,14 @@ impl HotSpell {
         self.hot.is_running()
     }
 
+    /// How long the computer has been too hot, up to the cooler readings since. `None` unless it
+    /// is too hot.
+    fn hot_for(&self, now: Instant) -> Option<Duration> {
+        let since = self.hot.since.get()?;
+        let until = self.cool.since.get().unwrap_or(now);
+        Some(until.saturating_duration_since(since))
+    }
+
     fn update(&self, hot: bool, now: Instant) -> Option<Stop> {
         if hot {
             self.cool.end();
@@ -176,6 +189,13 @@ impl HeatWatch {
 
     fn is_hot(&self) -> bool {
         matches!(self, Self::TooHot { spell, .. } if spell.is_hot())
+    }
+
+    fn hot_for(&self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::TooHot { spell, .. } => spell.hot_for(now),
+            Self::OnlyOverheating => None,
+        }
     }
 
     /// Fails if a limit that awake said it watches is gone.
@@ -248,17 +268,25 @@ impl Watch<'_> {
             return Ok(None);
         };
         let heat = power::heat(self.platform).map_err(Error::Heat)?;
-        let was_hot = watch.is_hot();
-        let stop = watch.update(heat, Instant::now())?;
-        match (was_hot, watch.is_hot()) {
-            (false, true) => report(format_args!(
-                "the computer is too hot. awake stops if it stays too hot for {}",
-                format_duration(self.args.hot)
-            )),
-            (true, false) => report("the computer cooled down"),
-            _ => {}
+        let now = Instant::now();
+        let hot_for = watch.hot_for(now);
+        let stop = watch.update(heat, now)?;
+        match (hot_for, watch.is_hot()) {
+            (None, true) => report(Tone::Warning, self.too_hot()),
+            (Some(hot_for), false) => report(
+                Tone::Good,
+                format_args!("cooled down after {}", span(hot_for)),
+            ),
+            (None, false) | (Some(_), true) => {}
         }
         Ok(stop)
+    }
+
+    /// awake stops at the first check after the time this names.
+    fn too_hot(&self) -> String {
+        let limit = self.args.hot;
+        let after = clock_in(limit).unwrap_or_else(|| format_duration(limit).to_string());
+        format!("too hot · stops after {after} if it stays hot")
     }
 
     fn time_is_up(&self) -> bool {
@@ -277,7 +305,7 @@ impl Watch<'_> {
                 return Ok(Some(Stop::TimeUp));
             };
             match self.signals.wait(Some(ready), timeout)? {
-                Wake::Signal => return Ok(Some(Stop::Signal)),
+                Wake::Signal(signal) => return Ok(Some(Stop::Signal(signal))),
                 Wake::Ready => return Ok(None),
                 Wake::Timeout => {}
             }
@@ -299,8 +327,8 @@ impl Watch<'_> {
             let Some(timeout) = next_wait(self.deadline, interval) else {
                 return Ok(Stop::TimeUp);
             };
-            if self.signals.wait(None, timeout)? == Wake::Signal {
-                return Ok(Stop::Signal);
+            if let Wake::Signal(signal) = self.signals.wait(None, timeout)? {
+                return Ok(Stop::Signal(signal));
             }
             if self.time_is_up() {
                 return Ok(Stop::TimeUp);
@@ -317,10 +345,12 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     let signals = StopSignals::listen()?;
     let platform = current_platform()?;
 
+    // The time awake ran counts from here, like the `--timeout`.
+    let started = Instant::now();
     let deadline = args
         .timeout
         .map(|timeout| {
-            Instant::now()
+            started
                 .checked_add(timeout)
                 .ok_or(Error::TimeoutTooLong(timeout))
         })
@@ -328,7 +358,8 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     let watched_heat = if args.ignore_heat {
         None
     } else {
-        checks_heat(platform, args.hot)?
+        let heat = power::heat(platform).map_err(Error::Heat)?;
+        HeatWatch::at_start(heat, args.hot)?
     };
     // On Linux, only the `--unplugged` count needs the lid. macOS also turns the display off.
     let has_lid = match (platform, args.unplugged) {
@@ -355,57 +386,47 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     let mut block = match block_sleep(&watch)? {
         Start::Blocked(block) => block,
         Start::Stopped(stop) => {
-            report(format_args!("{stop} before sleep was disabled"));
+            report(
+                stop.tone(),
+                format_args!("{stop} before sleep was disabled"),
+            );
             return Ok(());
         }
     };
+    // Said before any check can stop awake, because awake re-enables sleep either way.
     if block.was_disabled() {
-        report("sleep was already disabled. awake re-enables it when it stops");
+        report(
+            Tone::Warning,
+            "sleep already disabled · re-enabled when awake stops",
+        );
     }
     let stopped = keep_awake(&watch, &mut block, lid);
     let released = block.released();
     // Unblock sleep before anything else, even if waiting failed.
     if let Err(err) = block.release() {
         match &stopped {
-            Ok(stop) => report(stop),
+            Ok(stop) => report(stop.tone(), stop),
             Err(stopped) => report_error(stopped),
         }
         return Err(err.into());
     }
-    match stopped? {
-        Stop::Signal => report(released),
-        stop @ (Stop::TimeUp
-        | Stop::BatteryLow { .. }
-        | Stop::Unplugged(_)
-        | Stop::Hot(_)
-        | Stop::Overheating) => {
-            report(format_args!("{stop}, {released}"));
-        }
-    }
+    let stop = stopped?;
+    let ran = span(started.elapsed());
+    report(stop.tone(), format_args!("{stop} · ran {ran} · {released}"));
     Ok(())
-}
-
-fn checks_heat(platform: Platform, hot_limit: Duration) -> Result<Option<HeatWatch>, Error> {
-    let heat = power::heat(platform).map_err(Error::Heat)?;
-    let watch = HeatWatch::at_start(heat, hot_limit)?;
-    match watch {
-        None => report("this computer reports no thermal limits, so heat doesn't stop awake"),
-        Some(HeatWatch::OnlyOverheating) => report(
-            "this computer doesn't report when it is too hot, so only overheating stops awake",
-        ),
-        Some(HeatWatch::TooHot { .. }) => {}
-    }
-    Ok(watch)
 }
 
 pub(crate) fn restore() -> Result<(), Error> {
     match current_platform()? {
         Platform::MacOs => {
             macos::restore().map_err(Error::Restore)?;
-            report("sleep re-enabled");
+            report(Tone::Good, "sleep re-enabled");
         }
         Platform::Linux => {
-            report("nothing to restore. On Linux, the sleep lock ends with awake");
+            report(
+                Tone::Plain,
+                "nothing to restore · on Linux the lock ends with awake",
+            );
         }
     }
     Ok(())
@@ -422,12 +443,11 @@ fn current_platform() -> Result<Platform, Error> {
 
 /// On Linux, waits for logind's answer, unless a stop comes first.
 fn block_sleep(watch: &Watch<'_>) -> Result<Start, Error> {
-    // Stop before touching sleep settings if a stop came during setup.
     if watch.time_is_up() {
         return Ok(Start::Stopped(Stop::TimeUp));
     }
-    if watch.signals.wait(None, Duration::ZERO)? == Wake::Signal {
-        return Ok(Start::Stopped(Stop::Signal));
+    if let Wake::Signal(signal) = watch.signals.wait(None, Duration::ZERO)? {
+        return Ok(Start::Stopped(Stop::Signal(signal)));
     }
     let pending = match sleep::block(watch.platform).map_err(Error::Disable)? {
         Blocking::Blocked(block) => return Ok(Start::Blocked(block)),
@@ -448,48 +468,90 @@ fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Re
     if let Some(stop) = low {
         return Ok(stop);
     }
-    report(start_message(
-        watch.args,
-        watch.unplugged_limit(),
-        status,
-        watch.watched_heat.as_ref(),
-    ));
-    report(describe_power(status));
+    let ends_at = watch
+        .deadline
+        .and_then(|deadline| clock_in(deadline.saturating_duration_since(Instant::now())));
+    report(
+        Tone::Strong,
+        start_message(
+            watch.args,
+            watch.unplugged_limit(),
+            status,
+            watch.watched_heat.as_ref(),
+            ends_at.as_deref(),
+        ),
+    );
+    let (tone, power) = describe_power(status);
+    report(tone, power);
     if let Some(stop) = watch.heat()? {
         return Ok(stop);
     }
     watch_block(watch, block, lid, status.source)
 }
 
+/// Lists what stops awake, one per line, such as:
+///
+/// ```text
+/// awake 0.1.0 · sleep disabled · Ctrl-C to stop
+/// stops  below 20% on battery
+///        after 5m too hot
+///        when overheating
+/// ```
+///
+/// `ends_at` is the clock time of the `--timeout`.
 fn start_message(
     args: &Awake,
     unplugged: Option<Duration>,
     status: PowerStatus,
     heat: Option<&HeatWatch>,
+    ends_at: Option<&str>,
 ) -> String {
-    let (duration, sooner) = match args.timeout {
-        Some(timeout) => (format!(" for {}", format_duration(timeout)), " sooner"),
-        None => (String::new(), ""),
-    };
-    let low = format!("below {} on battery power", args.min_battery);
+    let mut stops = Vec::new();
+    if let Some(timeout) = args.timeout {
+        let after = format!("after {}", format_duration(timeout));
+        stops.push(match ends_at {
+            Some(at) => format!("at {at}, {after}"),
+            None => after,
+        });
+    }
+    stops.push(format!("below {} on battery", args.min_battery));
     // The `--unplugged` count never runs on an unknown power source.
-    let unplugged = unplugged_stop(unplugged).filter(|_| status.source != Source::Unknown);
-    let hot = heat.map(|heat| match heat {
-        HeatWatch::TooHot { overheating, .. } => {
-            let or_overheating = if *overheating { " or overheating" } else { "" };
-            format!(
-                "when too hot for {}{or_overheating}",
-                format_duration(args.hot)
-            )
+    if let Some(limit) = unplugged.filter(|_| status.source != Source::Unknown) {
+        stops.push(format!(
+            "after {} unplugged, lid closed",
+            format_duration(limit)
+        ));
+    }
+    let overheating = || "when overheating".to_owned();
+    let heat_note = match heat {
+        Some(HeatWatch::TooHot {
+            overheating: reported,
+            ..
+        }) => {
+            stops.push(format!("after {} too hot", format_duration(args.hot)));
+            stops.extend(reported.then(overheating));
+            None
         }
-        HeatWatch::OnlyOverheating => "when overheating".to_owned(),
-    });
-    let stops = match (unplugged.as_deref(), hot.as_deref()) {
-        (None, None) => format!("on Ctrl-C or {low}"),
-        (Some(last), None) | (None, Some(last)) => format!("on Ctrl-C, {low}, or {last}"),
-        (Some(unplugged), Some(hot)) => format!("on Ctrl-C, {low}, {unplugged}, or {hot}"),
+        Some(HeatWatch::OnlyOverheating) => {
+            stops.push(overheating());
+            Some("only overheating is reported")
+        }
+        None if args.ignore_heat => Some("ignored by --ignore-heat"),
+        None => Some("not watched, no thermal limits reported"),
     };
-    format!("sleep disabled{duration}. Stops{sooner} {stops}")
+
+    let mut lines = vec![format!(
+        "awake {} · sleep disabled · Ctrl-C to stop",
+        env!("CARGO_PKG_VERSION")
+    )];
+    let labels = std::iter::once("stops").chain(std::iter::repeat(""));
+    lines.extend(
+        labels
+            .zip(&stops)
+            .map(|(label, stop)| format!("{label:<5}  {stop}")),
+    );
+    lines.extend(heat_note.map(|note| format!("heat   {note}")));
+    lines.join("\n")
 }
 
 fn watch_block(
@@ -508,7 +570,7 @@ fn watch_block(
         if let Some(lid) = &mut lid
             && lid.watch().map_err(Error::Display)?
         {
-            report("the lid is closed, so awake turned the display off");
+            report(Tone::Plain, "lid closed · display off");
         }
         if checked.elapsed() < CHECK_INTERVAL {
             return Ok(None);
@@ -518,7 +580,8 @@ fn watch_block(
         let (status, stop) = watch.power()?;
         if stop.is_none() && status.source != source {
             source = status.source;
-            report(power_change(status, watch.args, watch.unplugged_limit()));
+            let (tone, change) = power_change(status, watch.args, watch.unplugged_limit());
+            report(tone, change);
         }
         Ok(stop)
     })
@@ -533,38 +596,61 @@ fn next_wait(deadline: Option<Instant>, interval: Duration) -> Option<Duration> 
     (!left.is_zero()).then(|| left.min(interval))
 }
 
-fn power_change(status: PowerStatus, args: &Awake, unplugged: Option<Duration>) -> String {
+/// On a source that may drain, also names the limits that now apply.
+fn power_change(status: PowerStatus, args: &Awake, unplugged: Option<Duration>) -> (Tone, String) {
+    let (tone, power) = describe_power(status);
     if !status.source.may_drain() {
-        return describe_power(status);
+        return (tone, power);
     }
-    let unplugged = unplugged_stop(unplugged)
+    let unplugged = unplugged
         .filter(|_| status.source == Source::Battery)
-        .map(|unplugged| format!(" or {unplugged}"))
+        .map(|limit| format!(" or after {} lid closed", format_duration(limit)))
         .unwrap_or_default();
-    format!(
-        "{}. Stops below {}{unplugged}",
-        describe_power(status),
-        args.min_battery,
+    (
+        tone,
+        format!("{power} · stops below {}{unplugged}", args.min_battery),
     )
 }
 
-fn unplugged_stop(limit: Option<Duration>) -> Option<String> {
-    limit.map(|limit| {
-        format!(
-            "after {} unplugged with the lid closed",
-            format_duration(limit)
-        )
-    })
+fn describe_power(status: PowerStatus) -> (Tone, String) {
+    let tone = if status.source.may_drain() {
+        Tone::Warning
+    } else {
+        Tone::Good
+    };
+    (tone, status.to_string())
 }
 
-fn describe_power(status: PowerStatus) -> String {
-    format!("the computer is now {status}")
+/// A length of time to the second, such as `3m27s`, or to the minute from an hour on, such as
+/// `3h02m`.
+fn span(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::power::{heat_of, percent};
+
+    const STARTED: &str = concat!(
+        "awake ",
+        env!("CARGO_PKG_VERSION"),
+        " · sleep disabled · Ctrl-C to stop"
+    );
+
+    fn later(start: Instant, seconds: u64) -> anyhow::Result<Instant> {
+        start
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or_else(|| anyhow::anyhow!("{seconds} seconds overflow"))
+    }
 
     #[test]
     fn a_passed_deadline_stops_before_blocking_sleep() -> anyhow::Result<()> {
@@ -607,39 +693,95 @@ mod tests {
             overheating,
         };
         let unplugged = args.unplugged;
+        let stops = |unplugged, source, heat: Option<&HeatWatch>| -> anyhow::Result<String> {
+            let message = start_message(&args, unplugged, on(source), heat, None);
+            let stops = message
+                .strip_prefix(&format!("{STARTED}\n"))
+                .ok_or_else(|| anyhow::anyhow!("{message:?} doesn't start with {STARTED:?}"))?;
+            Ok(stops.to_owned())
+        };
         assert_eq!(
-            start_message(&args, unplugged, on(Source::Ac), None),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or after 30m unplugged \
-             with the lid closed"
+            stops(unplugged, Source::Ac, Some(&too_hot(true)))?,
+            "stops  below 20% on battery\n       after 30m unplugged, lid closed\n       \
+             after 10m too hot\n       when overheating"
         );
         assert_eq!(
-            start_message(&args, unplugged, on(Source::Unknown), None),
-            "sleep disabled. Stops on Ctrl-C or below 20% on battery power"
+            stops(unplugged, Source::Unknown, None)?,
+            "stops  below 20% on battery\n\
+             heat   not watched, no thermal limits reported"
         );
         // A Mac without a lid has no unplugged limit.
         assert_eq!(
-            start_message(&args, None, on(Source::Battery), None),
-            "sleep disabled. Stops on Ctrl-C or below 20% on battery power"
-        );
-        assert_eq!(
-            start_message(&args, unplugged, on(Source::Ac), Some(&too_hot(true))),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, after 30m unplugged with \
-             the lid closed, or when too hot for 10m or overheating"
+            stops(None, Source::Battery, Some(&too_hot(true)))?,
+            "stops  below 20% on battery\n       after 10m too hot\n       when overheating"
         );
         // Nothing reports overheating, so awake doesn't say that it stops then.
         assert_eq!(
-            start_message(&args, unplugged, on(Source::Unknown), Some(&too_hot(false))),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or when too hot for 10m"
+            stops(unplugged, Source::Unknown, Some(&too_hot(false)))?,
+            "stops  below 20% on battery\n       after 10m too hot"
         );
         assert_eq!(
-            start_message(
-                &args,
+            stops(
                 unplugged,
-                on(Source::Unknown),
+                Source::Unknown,
                 Some(&HeatWatch::OnlyOverheating)
-            ),
-            "sleep disabled. Stops on Ctrl-C, below 20% on battery power, or when overheating"
+            )?,
+            "stops  below 20% on battery\n       when overheating\n\
+             heat   only overheating is reported"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_start_message_names_the_timeout_and_ignored_heat() -> anyhow::Result<()> {
+        let args = Awake {
+            min_battery: percent(20)?,
+            timeout: Some(Duration::from_mins(150)),
+            unplugged: None,
+            hot: Duration::from_mins(5),
+            ignore_heat: true,
+        };
+        let status = PowerStatus {
+            source: Source::Ac,
+            battery: None,
+        };
+        assert_eq!(
+            start_message(&args, None, status, None, Some("23:40:03")),
+            format!(
+                "{STARTED}\nstops  at 23:40:03, after 2h 30m\n       below 20% on battery\n\
+                 heat   ignored by --ignore-heat"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn spans_round_down_to_the_second_or_minute() {
+        for (seconds, span_of) in [
+            (0, "0s"),
+            (59, "59s"),
+            (207, "3m27s"),
+            (3599, "59m59s"),
+            (3600, "1h00m"),
+            (10_957, "3h02m"),
+        ] {
+            assert_eq!(span(Duration::from_secs(seconds)), span_of);
+        }
+        assert_eq!(span(Duration::from_millis(1999)), "1s");
+    }
+
+    #[test]
+    fn a_spell_counts_hot_time_up_to_the_cooler_readings() -> anyhow::Result<()> {
+        let spell = HotSpell::new(Duration::from_mins(5));
+        let start = Instant::now();
+        let at = |seconds| later(start, seconds);
+        assert_eq!(spell.hot_for(at(0)?), None);
+        spell.update(true, at(30)?);
+        assert_eq!(spell.hot_for(at(90)?), Some(Duration::from_mins(1)));
+        spell.update(false, at(120)?);
+        assert_eq!(spell.hot_for(at(150)?), Some(Duration::from_secs(90)));
+        spell.update(false, at(180)?);
+        assert_eq!(spell.hot_for(at(180)?), None);
         Ok(())
     }
 
@@ -648,12 +790,10 @@ mod tests {
         let spell = HotSpell::new(Duration::from_mins(5));
         let start = Instant::now();
         let stop_at = |hot, seconds| -> anyhow::Result<Option<String>> {
-            let now = start
-                .checked_add(Duration::from_secs(seconds))
-                .ok_or_else(|| anyhow::anyhow!("{seconds} seconds overflow"))?;
+            let now = later(start, seconds)?;
             Ok(spell.update(hot, now).map(|stop| stop.to_string()))
         };
-        let reached = Some("the computer was too hot for 5m".to_owned());
+        let reached = Some("too hot for 5m".to_owned());
 
         assert_eq!(stop_at(false, 0)?, None);
         assert!(!spell.is_hot());
@@ -807,7 +947,7 @@ mod tests {
             let stop = unplugged.update(source, || Ok(closed), now)?;
             Ok(stop.map(|stop| stop.to_string()))
         };
-        let reached = Some("unplugged with the lid closed for 1h".to_owned());
+        let reached = Some("unplugged 1h, lid closed".to_owned());
 
         assert_eq!(stop_at(Source::Ac, true, 0)?, None);
         // Someone is using the computer, so the count doesn't run.

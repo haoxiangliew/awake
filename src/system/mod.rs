@@ -15,6 +15,7 @@
 pub(crate) mod command;
 pub(crate) mod lid;
 pub(crate) mod pmset;
+pub(crate) mod report;
 
 use std::os::fd::AsFd;
 

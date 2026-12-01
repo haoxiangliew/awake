@@ -6,12 +6,10 @@ mod power;
 mod sleep;
 mod system;
 
-use std::error::Error as StdError;
-use std::fmt::{self, Display};
-use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use crate::cli::Run;
+use crate::system::report::{load_time_zone, report_error, report_hint};
 
 fn main() -> ExitCode {
     let run = match cli::parse(std::env::args_os()) {
@@ -26,7 +24,13 @@ fn main() -> ExitCode {
     };
 
     let result = match run {
-        Run::Awake(args) => awake::run(&args),
+        Run::Awake(args) => {
+            // Before awake handles signals, so that Ctrl-C still ends a lookup that hangs.
+            load_time_zone();
+            awake::run(&args)
+        }
+        // Re-enabling sleep must not wait for a time zone lookup, and neither must the error if
+        // it fails.
         Run::Restore => awake::restore(),
     };
     match result {
@@ -38,41 +42,5 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Skips `message` if the write would stall awake, because a stalled awake keeps sleep blocked
-/// without checking its limits.
-fn report(message: impl Display) {
-    if !system::write_stalls(io::stderr()) {
-        print(message);
-    }
-}
-
-/// Reports `err` even if the write stalls awake, because awake is about to exit.
-fn report_error(err: &dyn StdError) {
-    print(Chain(err));
-}
-
-fn report_hint(hint: &str) {
-    print(hint);
-}
-
-fn print(message: impl Display) {
-    // If stderr is gone, there is nowhere left to report to.
-    drop(writeln!(io::stderr().lock(), "awake: {message}"));
-}
-
-struct Chain<'a>(&'a dyn StdError);
-
-impl Display for Chain<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)?;
-        let mut source = self.0.source();
-        while let Some(err) = source {
-            write!(f, ": {err}")?;
-            source = err.source();
-        }
-        Ok(())
     }
 }

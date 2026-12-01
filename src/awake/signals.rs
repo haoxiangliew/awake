@@ -1,10 +1,13 @@
 //! Stop signals, delivered through a socket, so awake can wait for a signal and another file at
 //! once.
 
+use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::os::raw::c_int;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -33,16 +36,38 @@ pub(crate) enum SignalsError {
 
     #[error("can't wait for Ctrl-C")]
     Wait(#[source] io::Error),
+
+    #[error("a stop signal woke awake, but none was recorded")]
+    Unrecorded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Signal(c_int);
+
+impl fmt::Display for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            SIGINT => f.write_str("Ctrl-C"),
+            SIGQUIT => f.write_str("Ctrl-\\"),
+            SIGTSTP => f.write_str("Ctrl-Z"),
+            signal => match signal_hook::low_level::signal_name(signal) {
+                Some(name) => f.write_str(name),
+                None => write!(f, "signal {signal}"),
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct StopSignals {
     socket: UnixStream,
+    /// The position in [`STOP`] of the last stop signal, plus 1, or 0 before any.
+    last: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wake {
-    Signal,
+    Signal(Signal),
     /// The other file is readable, or closed.
     Ready,
     Timeout,
@@ -51,21 +76,38 @@ pub(crate) enum Wake {
 impl StopSignals {
     /// Once this returns, the stop signals no longer kill awake, so it must stop on
     /// [`Wake::Signal`].
+    ///
+    /// A signal that arrives between its two handlers is recorded but doesn't wake the socket,
+    /// so [`wait`](Self::wait) also checks the record.
     pub(crate) fn listen() -> Result<Self, SignalsError> {
         let (socket, writer) = UnixStream::pair().map_err(SignalsError::Listen)?;
-        for signal in STOP {
+        let last = Arc::new(AtomicUsize::new(0));
+        for (position, signal) in STOP.into_iter().enumerate() {
+            // Handlers run in the order they were added, so the signal is recorded before the
+            // socket wakes `wait`.
+            signal_hook::flag::register_usize(signal, Arc::clone(&last), position + 1)
+                .map_err(SignalsError::Listen)?;
             let writer = writer.try_clone().map_err(SignalsError::Listen)?;
             signal_hook::low_level::pipe::register(signal, writer).map_err(SignalsError::Listen)?;
         }
-        Ok(Self { socket })
+        Ok(Self { socket, last })
     }
 
-    /// A signal wins if `other` is readable too.
+    fn recorded(&self) -> Option<Signal> {
+        let position = self.last.load(Ordering::SeqCst).checked_sub(1)?;
+        STOP.get(position).copied().map(Signal)
+    }
+
+    /// A signal wins if `other` is readable too. Once a signal has arrived, every wait returns
+    /// it.
     pub(crate) fn wait(
         &self,
         other: Option<BorrowedFd<'_>>,
         timeout: Duration,
     ) -> Result<Wake, SignalsError> {
+        if let Some(signal) = self.recorded() {
+            return Ok(Wake::Signal(signal));
+        }
         let timeout =
             Timespec::try_from(timeout).map_err(|err| SignalsError::Wait(io::Error::other(err)))?;
         let mut fds: Vec<PollFd<'_>> = std::iter::once(PollFd::new(&self.socket, PollFlags::IN))
@@ -73,7 +115,7 @@ impl StopSignals {
             .collect();
         poll_through_interrupts(&mut fds, &timeout).map_err(SignalsError::Wait)?;
         Ok(if fds.first().is_some_and(is_set) {
-            Wake::Signal
+            Wake::Signal(self.recorded().ok_or(SignalsError::Unrecorded)?)
         } else if fds.get(1).is_some_and(is_set) {
             Wake::Ready
         } else {
@@ -118,8 +160,37 @@ mod tests {
         assert_eq!(signals.wait(Some(reader.as_fd()), SHORT)?, Wake::Ready);
 
         signal_hook::low_level::raise(SIGUSR1)?;
-        assert_eq!(signals.wait(None, SHORT)?, Wake::Signal);
-        assert_eq!(signals.wait(Some(reader.as_fd()), SHORT)?, Wake::Signal);
+        let usr1 = Wake::Signal(Signal(SIGUSR1));
+        assert_eq!(signals.wait(None, SHORT)?, usr1);
+        assert_eq!(signals.wait(Some(reader.as_fd()), SHORT)?, usr1);
         Ok(())
+    }
+
+    #[test]
+    fn a_recorded_signal_wakes_without_the_socket() -> anyhow::Result<()> {
+        let (socket, mut writer) = UnixStream::pair()?;
+        let signals = StopSignals {
+            socket,
+            last: Arc::new(AtomicUsize::new(0)),
+        };
+        assert_eq!(signals.wait(None, SHORT)?, Wake::Timeout);
+        // As after a signal between its two handlers.
+        signals.last.store(1, Ordering::SeqCst);
+        assert_eq!(signals.wait(None, SHORT)?, Wake::Signal(Signal(SIGINT)));
+
+        signals.last.store(0, Ordering::SeqCst);
+        writer.write_all(&[0])?;
+        assert!(matches!(
+            signals.wait(None, SHORT),
+            Err(SignalsError::Unrecorded)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn names_a_signal_by_its_key() {
+        assert_eq!(Signal(SIGINT).to_string(), "Ctrl-C");
+        assert_eq!(Signal(SIGQUIT).to_string(), "Ctrl-\\");
+        assert_eq!(Signal(SIGTERM).to_string(), "SIGTERM");
     }
 }

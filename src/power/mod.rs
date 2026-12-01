@@ -92,7 +92,6 @@ pub(crate) struct InvalidPercent(String);
 impl FromStr for Percent {
     type Err = InvalidPercent;
 
-    /// Parses `85` or `85%`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let digits = s.strip_suffix('%').unwrap_or(s);
         digits
@@ -156,7 +155,7 @@ impl PowerStatus {
 impl fmt::Display for PowerStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.battery {
-            Some(charge) => write!(f, "on {} at {charge}", self.source),
+            Some(charge) => write!(f, "on {}, {charge}", self.source),
             None => write!(f, "on {}", self.source),
         }
     }
@@ -229,7 +228,7 @@ mod tests {
             source: Source::Battery,
             battery: Some(percent(85)?),
         };
-        assert_eq!(laptop.to_string(), "on battery power at 85%");
+        assert_eq!(laptop.to_string(), "on battery power, 85%");
         let desktop = PowerStatus {
             source: Source::Ac,
             battery: None,

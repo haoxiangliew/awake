@@ -88,7 +88,7 @@ impl Error {
                 Some("pass --unplugged off to run without this check")
             }
             Self::Restore(PmsetError::Running) => Some(
-                "the running awake re-enables sleep when it stops. If none is running, run `sudo \
+                "the running awake re-enables sleep when it stops · if none is running, run `sudo \
                  pmset -a disablesleep 0`",
             ),
             Self::Restore(_)
@@ -96,7 +96,7 @@ impl Error {
                 PmsetError::RetryFailed { .. } | PmsetError::DisableTimedOut(_),
             )) => Some(RESTORE_HINT),
             Self::Disable(SleepError::Inhibit(InhibitError::Failed { .. })) => Some(
-                "awake needs systemd-logind. If polkit denies the lock, such as over SSH, run \
+                "awake needs systemd-logind · if polkit denies the lock, such as over SSH, run \
                  awake with sudo",
             ),
             Self::Unsupported

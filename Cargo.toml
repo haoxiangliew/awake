@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 license = "Apache-2.0"
-description = "Keep a Mac or Linux computer awake, even with the lid closed, until Ctrl-C, a time limit or a low battery"
+description = "Keep a Mac or Linux computer awake, even with the lid closed"
 publish = false
 
 [dependencies]
@@ -17,6 +17,11 @@ clap = { version = "4.6", default-features = false, features = [
 ] }
 signal-hook = { version = "0.4", default-features = false }
 humantime = "2.4"
+jiff = { version = "1.0", default-features = false, features = [
+  "std",
+  "tz-system",
+  "tzdb-zoneinfo",
+] }
 rustix = { version = "1.1", default-features = false, features = [
   "event",
   "process",
@@ -69,7 +74,7 @@ indexing_slicing = "deny"
 string_slice = "deny"
 exit = "deny"
 
-# lost errors and implicit behaviour
+# lost errors and implicit behavior
 let_underscore_must_use = "deny"
 map_err_ignore = "deny"
 as_conversions = "warn"

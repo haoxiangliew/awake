@@ -5,11 +5,10 @@ use clap::Parser;
 
 use crate::power::{InvalidPercent, Percent};
 
-/// Keep the computer awake, even with the lid closed, until Ctrl-C, a time limit, or a low battery.
+/// Keep the computer awake, even with the lid closed.
 ///
 /// awake stops and re-enables sleep on Ctrl-C, Ctrl-\, Ctrl-Z, SIGTTIN, SIGTERM, SIGHUP, SIGUSR1,
-/// SIGUSR2 or SIGALRM. It also stops when a limit is reached, when the computer stays too hot for
-/// longer than --hot, or when it overheats. It checks the power source and heat every 30 seconds.
+/// SIGUSR2 or SIGALRM, and at the limits below. It checks the limits every 30 seconds.
 ///
 /// Closing the terminal stops awake, even under nohup. To keep it running, start it in tmux or
 /// screen.
@@ -35,8 +34,9 @@ struct Cli {
     #[arg(short, long, value_name = "DURATION", value_parser = parse_duration)]
     timeout: Option<Duration>,
 
-    /// Stop after this long on battery power with the lid closed, without a break, or "off" for no
-    /// limit.
+    /// Stop after this long on battery power with the lid closed, or "off" for no limit.
+    ///
+    /// Plugging in or opening the lid restarts the count.
     #[arg(
         short,
         long,
