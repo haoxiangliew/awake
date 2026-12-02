@@ -71,6 +71,10 @@ impl Percent {
         self.0
     }
 
+    pub(crate) fn checked_sub(self, other: Self) -> Option<Self> {
+        self.0.checked_sub(other.0).map(Self)
+    }
+
     /// `now` as a share of `full`, capped at 100%, because a worn battery can report more than
     /// its full charge. `None` when `full` is 0.
     pub(crate) fn from_ratio(now: u64, full: u64) -> Option<Self> {
@@ -192,6 +196,14 @@ mod tests {
         assert_eq!(Percent::from_ratio(50, 48), Some(percent(100)?));
         assert_eq!(Percent::from_ratio(0, 48), Some(percent(0)?));
         assert_eq!(Percent::from_ratio(10, 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn percent_subtracts_down_to_zero() -> anyhow::Result<()> {
+        assert_eq!(percent(85)?.checked_sub(percent(20)?), Some(percent(65)?));
+        assert_eq!(percent(20)?.checked_sub(percent(20)?), Some(percent(0)?));
+        assert_eq!(percent(19)?.checked_sub(percent(20)?), None);
         Ok(())
     }
 

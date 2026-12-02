@@ -26,9 +26,23 @@ struct Cli {
         long,
         value_name = "PERCENT",
         default_value = "20",
-        value_parser = parse_min_battery
+        value_parser = parse_percent
     )]
     min_battery: Percent,
+
+    /// Stop once the battery has drained this much since awake started, or "off" for no limit.
+    ///
+    /// With 20, an awake that starts at 85% stops at 65%. Charging doesn't restart the count.
+    #[arg(
+        short = 'd',
+        long,
+        value_name = "PERCENT",
+        default_value = "20",
+        value_parser = parse_max_drain
+    )]
+    // clap treats a plain `Option` as optional, so the full path lets `parse_max_drain` return
+    // `None` for `off`.
+    max_drain: ::std::option::Option<Percent>,
 
     /// Stop after this long, such as 45m or 2h30m.
     #[arg(short, long, value_name = "DURATION", value_parser = parse_duration)]
@@ -44,11 +58,14 @@ struct Cli {
         default_value = "30m",
         value_parser = parse_unplugged
     )]
-    // clap treats a plain `Option` as optional, so the full path lets `parse_unplugged` return
-    // `None` for `off`.
+    // As for `max_drain`.
     unplugged: ::std::option::Option<Duration>,
 
-    /// Stop after the computer has been too hot for this long. Overheating stops awake at once.
+    /// Stop after the computer has been too hot for this long, or at once when it overheats,
+    /// while no display is in use.
+    ///
+    /// A display is in use while the lid is open, or while an external display is connected, even
+    /// asleep. A computer without a lid counts as open, so heat never stops awake there.
     #[arg(
         long,
         value_name = "DURATION",
@@ -65,7 +82,14 @@ struct Cli {
     /// Re-enable sleep after awake was killed. Only macOS needs it.
     #[arg(
         long,
-        conflicts_with_all = ["min_battery", "timeout", "unplugged", "hot", "ignore_heat"]
+        conflicts_with_all = [
+            "min_battery",
+            "max_drain",
+            "timeout",
+            "unplugged",
+            "hot",
+            "ignore_heat"
+        ]
     )]
     restore: bool,
 }
@@ -80,6 +104,8 @@ pub(crate) enum Run {
 pub(crate) struct Awake {
     /// At least 1%.
     pub(crate) min_battery: Percent,
+    /// At least 1%, or `None` for `off`.
+    pub(crate) max_drain: Option<Percent>,
     /// Longer than zero.
     pub(crate) timeout: Option<Duration>,
     /// Longer than zero, or `None` for `off`.
@@ -101,6 +127,7 @@ where
     }
     Ok(Run::Awake(Awake {
         min_battery: cli.min_battery,
+        max_drain: cli.max_drain,
         timeout: cli.timeout,
         unplugged: cli.unplugged,
         hot: cli.hot,
@@ -108,13 +135,21 @@ where
     }))
 }
 
-/// Rejects 0, because that limit would never trigger.
-fn parse_min_battery(s: &str) -> Result<Percent, String> {
+/// Rejects 0. A `--min-battery` of 0 would never stop awake, and a `--max-drain` of 0 would stop
+/// it at once.
+fn parse_percent(s: &str) -> Result<Percent, String> {
     let percent: Percent = s.parse().map_err(|err: InvalidPercent| err.to_string())?;
     if percent.get() == 0 {
-        return Err("the battery limit must be at least 1%".to_owned());
+        return Err("the limit must be at least 1%".to_owned());
     }
     Ok(percent)
+}
+
+fn parse_max_drain(s: &str) -> Result<Option<Percent>, String> {
+    if s == "off" {
+        return Ok(None);
+    }
+    parse_percent(s).map(Some)
 }
 
 fn parse_unplugged(s: &str) -> Result<Option<Duration>, String> {
@@ -154,6 +189,7 @@ mod tests {
     fn awake(min_battery: u8, timeout: Option<Duration>) -> anyhow::Result<Run> {
         Ok(Run::Awake(Awake {
             min_battery: percent(min_battery)?,
+            max_drain: Some(percent(20)?),
             timeout,
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(5),
@@ -167,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_a_battery_an_unplugged_and_a_hot_limit() -> anyhow::Result<()> {
+    fn defaults_to_a_battery_a_drain_an_unplugged_and_a_hot_limit() -> anyhow::Result<()> {
         assert_eq!(parse_ok(&[])?, awake(20, None)?);
         Ok(())
     }
@@ -193,6 +229,9 @@ mod tests {
             &["-b", "0"][..],
             &["-b", "101"],
             &["-b", "half"],
+            &["-d", "0"],
+            &["-d", "101"],
+            &["-d", "never"],
             &["-t", "0s"],
             &["-t", "90"],
             &["-t", "soon"],
@@ -214,6 +253,7 @@ mod tests {
     fn an_unplugged_limit() -> anyhow::Result<()> {
         let expected = Run::Awake(Awake {
             min_battery: percent(20)?,
+            max_drain: Some(percent(20)?),
             timeout: None,
             unplugged: Some(Duration::from_hours(1)),
             hot: Duration::from_mins(5),
@@ -223,6 +263,7 @@ mod tests {
         assert_eq!(parse_ok(&["-u", "60m"])?, expected);
         let off = Run::Awake(Awake {
             min_battery: percent(20)?,
+            max_drain: Some(percent(20)?),
             timeout: None,
             unplugged: None,
             hot: Duration::from_mins(5),
@@ -233,11 +274,28 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_limit() -> anyhow::Result<()> {
+        for (args, max_drain) in [
+            (&["--max-drain", "35"][..], Some(percent(35)?)),
+            (&["-d", "35%"], Some(percent(35)?)),
+            (&["-d", "off"], None),
+        ] {
+            let Run::Awake(awake) = parse_ok(args)? else {
+                anyhow::bail!("expected Run::Awake");
+            };
+            assert_eq!(awake.max_drain, max_drain, "{args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_takes_no_limits() -> anyhow::Result<()> {
         assert_eq!(parse_ok(&["--restore"])?, Run::Restore);
         let err = parse_err(&["--restore", "-t", "1h"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         let err = parse_err(&["--restore", "-b", "50"])?;
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        let err = parse_err(&["--restore", "-d", "50"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         let err = parse_err(&["--restore", "-u", "1h"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);

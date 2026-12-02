@@ -6,8 +6,9 @@ pub(crate) mod macos;
 use thiserror::Error;
 
 use self::linux::{InhibitError, Inhibitor, Pending};
-use self::macos::{DisplayError, Lid, PmsetError, SleepDisabled};
+use self::macos::{Lid, PmsetError, SleepDisabled};
 use crate::system::Platform;
+use crate::system::display::DisplayError;
 
 #[derive(Debug, Error)]
 pub(crate) enum SleepError {

@@ -9,7 +9,7 @@ Keep a Mac or Linux computer awake, even with the lid closed.
 ## Synopsis
 
 ```sh
-awake [-b PERCENT] [-t DURATION] [-u DURATION] [--hot DURATION | --ignore-heat]
+awake [-b PERCENT] [-d PERCENT] [-t DURATION] [-u DURATION] [--hot DURATION | --ignore-heat]
 awake --restore
 ```
 
@@ -37,9 +37,10 @@ Without Nix, run `cargo build --release` with Rust 1.91 or newer. The binary is
 | Option                        | Default | Effect                                                                        |
 | ----------------------------- | ------- | ----------------------------------------------------------------------------- |
 | `-b`, `--min-battery PERCENT` | `20`    | Stop below this charge while the battery may be draining.                     |
+| `-d`, `--max-drain PERCENT`   | `20`    | Stop once the battery has drained this much. `off` disables it.               |
 | `-t`, `--timeout DURATION`    | none    | Stop after this long.                                                         |
 | `-u`, `--unplugged DURATION`  | `30m`   | Stop after this long on battery power with the lid closed. `off` disables it. |
-| `--hot DURATION`              | `5m`    | Stop after the computer has been too hot for this long.                       |
+| `--hot DURATION`              | `5m`    | Stop after this long too hot, while no display is in use.                     |
 | `--ignore-heat`               |         | Don't stop for heat.                                                          |
 | `--restore`                   |         | Re-enable sleep after awake was killed. Only [macOS](#macos) needs it.        |
 | `-h`, `--help`                |         | Print help.                                                                   |
@@ -54,7 +55,7 @@ Without Nix, run `cargo build --release` with Rust 1.91 or newer. The binary is
 awake                 # until Ctrl-C or a default limit
 awake -t 2h30m        # also stop after 2½ hours
 awake -b 40 -t 45m    # stop below 40% on battery power, or after 45 minutes
-awake -u off          # run on battery power until the battery limit
+awake -d off -u off   # run on battery power until the battery limit
 awake --hot 15m       # stop after 15 minutes too hot
 ```
 
@@ -68,9 +69,12 @@ minute late.
 | Signal      | Ctrl-C, `Ctrl-\`, Ctrl-Z, SIGTTIN, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGALRM |
 | Time        | `--timeout` has passed.                                                       |
 | Low battery | The charge is below `--min-battery` and the battery may be draining.          |
+| Drained     | The charge is `--max-drain` below the charge at the start.                    |
 | Unplugged   | The computer has been on battery power with the lid closed for `--unplugged`. |
 | Too hot     | The system has slowed the computer down for `--hot`.                          |
 | Overheating | The system reports that slowing the computer down isn't enough.               |
+
+Heat counts only while no [display is in use](#heat).
 
 Closing the terminal sends SIGHUP, which stops awake even under `nohup`. To keep it running, start
 it in `tmux` or `screen`.
@@ -79,6 +83,9 @@ it in `tmux` or `screen`.
 
 The battery may be draining on battery power, on a charger too weak to hold the charge, and on a
 power source awake can't identify. awake won't start below `--min-battery` then.
+
+`--max-drain` counts from the charge at the start, only while the battery may be draining.
+Charging doesn't restart it.
 
 Opening the lid or plugging in restarts the `--unplugged` count. The count never runs on a power
 source awake can't identify, or on a computer without a lid.
@@ -90,11 +97,15 @@ source awake can't identify, or on a computer without a lid.
 | Too hot     | `Heavy`                | a thermal zone at a `passive` trip point, or a `cros_ec` sensor at its limit |
 | Overheating | `Trapping`, `Sleeping` | a thermal zone at a `hot` or `critical` trip point                           |
 
-The `--hot` count starts over once the computer has been cooler for a minute. awake starts while the
-computer is too hot, but not while it is overheating.
+Heat counts only while the lid is closed and no external display is connected. A sleeping display
+counts as connected, and on Linux so does a docking station. awake doesn't watch heat on a computer
+without a lid.
 
-awake stops only for the limits that the system reports, and its start message names them. If one
-of them disappears while awake runs, awake exits with an error.
+The `--hot` count starts over once the computer has been cooler for a minute, or a display is in
+use. awake won't start while overheating with no display in use.
+
+awake stops only for the limits that the system reports. Its start message names them. If one
+disappears while awake runs, awake exits with an error.
 
 ## macOS
 
@@ -116,7 +127,7 @@ The lock ends with the process.
 A local session needs no root. Other sessions, such as SSH, need `sudo awake`. Where sudo limits
 `PATH`, as on Ubuntu, run `sudo "$(command -v awake)"`.
 
-awake runs `systemd-inhibit`, and `busctl` unless `--unplugged` is `off`. It looks for them in
-`/run/current-system/sw/bin`, `/usr/bin` and `/bin`.
+awake looks for a lid switch in `/sys/class/input`. It runs `systemd-inhibit` and `busctl`, from
+`/run/current-system/sw/bin`, `/usr/bin` or `/bin`.
 
 GNOME and KDE honor the lock, but check that closing the lid doesn't suspend before you rely on it.

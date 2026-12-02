@@ -5,8 +5,9 @@ use thiserror::Error;
 use super::signals::SignalsError;
 use crate::power::{Percent, PowerError};
 use crate::sleep::linux::{self, InhibitError};
-use crate::sleep::macos::{DisplayError, PmsetError, RESTORE_HINT};
+use crate::sleep::macos::{PmsetError, RESTORE_HINT};
 use crate::sleep::{ReleaseError, SleepError};
+use crate::system::display::DisplayError;
 use crate::system::lid::LidError;
 
 #[derive(Debug, Error)]
@@ -29,7 +30,7 @@ pub(crate) enum Error {
     #[error("can't read the power status")]
     Status(#[source] PowerError),
 
-    #[error("refusing to start, because the computer is overheating")]
+    #[error("refusing to start while overheating with no display in use")]
     Overheating,
 
     #[error("can't read how hot the computer is")]
@@ -52,6 +53,9 @@ pub(crate) enum Error {
 
     #[error("can't watch the lid")]
     Display(#[source] DisplayError),
+
+    #[error("can't tell whether a display is in use")]
+    InUse(#[source] DisplayError),
 
     /// Nothing would re-enable sleep if awake were killed, so awake stops.
     #[error(transparent)]
@@ -81,10 +85,16 @@ impl Error {
     pub(crate) fn hint(&self) -> Option<&'static str> {
         match self {
             Self::NotRoot => Some("run the same command with sudo"),
-            Self::Overheating => Some("let it cool down, or pass --ignore-heat"),
-            Self::Heat(_) | Self::HeatLost => Some("pass --ignore-heat to run without this check"),
-            // On Linux, only the `--unplugged` count reads the lid.
-            Self::Lid(LidError::Busctl(_) | LidError::Logind(_)) => {
+            Self::Overheating => Some("let it cool down, open the lid, or pass --ignore-heat"),
+            // A Mac with a lid looks for an external display even with `--ignore-heat`, to turn
+            // the display off.
+            Self::Heat(_)
+            | Self::HeatLost
+            | Self::InUse(DisplayError::Lid(LidError::Busctl(_) | LidError::Logind { .. })) => {
+                Some("pass --ignore-heat to run without this check")
+            }
+            // On Linux, only the `--unplugged` count reads the lid this way.
+            Self::Lid(LidError::Busctl(_) | LidError::Logind { .. }) => {
                 Some("pass --unplugged off to run without this check")
             }
             Self::Restore(PmsetError::Running) => Some(
@@ -109,6 +119,7 @@ impl Error {
             | Self::Check(_)
             | Self::Lid(_)
             | Self::Display(_)
+            | Self::InUse(_)
             | Self::GuardExited(_)
             | Self::Release(_) => None,
         }
@@ -142,16 +153,22 @@ mod tests {
         assert_eq!(err.hint(), Some(RESTORE_HINT));
     }
 
-    #[test]
-    fn only_a_lid_that_logind_cant_report_hints_at_unplugged_off() {
-        let failed = |command: &str| CommandError::TimedOut {
+    fn failed(command: &str) -> CommandError {
+        CommandError::TimedOut {
             command: command.to_owned(),
             timeout: Duration::from_secs(10),
-        };
+        }
+    }
+
+    #[test]
+    fn only_a_lid_that_logind_cant_report_hints_at_unplugged_off() {
         let hint = Some("pass --unplugged off to run without this check");
         for err in [
             LidError::Busctl(failed("busctl get-property")),
-            LidError::Logind("b maybe".to_owned()),
+            LidError::Logind {
+                property: "LidClosed",
+                value: "b maybe".to_owned(),
+            },
         ] {
             assert_eq!(Error::Lid(err).hint(), hint);
         }
@@ -162,6 +179,29 @@ mod tests {
             LidError::State("Maybe".to_owned()),
         ] {
             assert_eq!(Error::Lid(err).hint(), None);
+        }
+    }
+
+    #[test]
+    fn only_a_display_that_logind_cant_report_hints_at_ignore_heat() {
+        let hint = Some("pass --ignore-heat to run without this check");
+        for err in [
+            LidError::Busctl(failed("busctl get-property")),
+            LidError::Logind {
+                property: "Docked",
+                value: "b maybe".to_owned(),
+            },
+        ] {
+            assert_eq!(Error::InUse(DisplayError::Lid(err)).hint(), hint);
+        }
+        // A Mac with a lid reads these even with `--ignore-heat`.
+        for err in [
+            DisplayError::Lid(LidError::Ioreg(failed("ioreg -r"))),
+            DisplayError::Lid(LidError::NoState),
+            DisplayError::Run(failed("system_profiler SPDisplaysDataType -json")),
+            DisplayError::Displays,
+        ] {
+            assert_eq!(Error::InUse(err).hint(), None);
         }
     }
 }

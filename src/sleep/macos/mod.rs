@@ -16,7 +16,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use self::guard::{Guard, Switch};
-pub(crate) use self::lid::{DisplayError, Lid};
+pub(crate) use self::lid::{Lid, Look, Seen};
 use self::lock::{LOCK, RunLock};
 use crate::system::command::{CommandError, Stderr};
 use crate::system::pmset::{self, PMSET};

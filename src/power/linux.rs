@@ -175,14 +175,10 @@ pub(crate) fn heat() -> Result<Heat, SysfsError> {
     heat_in(Path::new(THERMAL), Path::new(HWMON))
 }
 
-/// Reads `hwmon` only if no zone in `thermal` is hot or overheating. The controller's limits say
-/// at most that the computer is hot, so they can't change what awake does then.
+/// Reads both `thermal` and `hwmon`, however hot a zone is. awake picks the limits it watches
+/// from its first reading, and it can start while a zone overheats.
 fn heat_in(thermal: &Path, hwmon: &Path) -> Result<Heat, SysfsError> {
-    let zones = zones_heat(thermal)?;
-    if zones.hot == Some(true) || zones.overheating == Some(true) {
-        return Ok(zones);
-    }
-    Ok(zones.merge(ec_heat(hwmon)?))
+    Ok(zones_heat(thermal)?.merge(ec_heat(hwmon)?))
 }
 
 fn zones_heat(root: &Path) -> Result<Heat, SysfsError> {
@@ -1037,41 +1033,59 @@ mod tests {
     }
 
     #[test]
-    fn a_hot_zone_needs_no_embedded_controller() -> anyhow::Result<()> {
-        let zone = |temp| {
+    fn a_hot_zone_still_reads_the_embedded_controller() -> anyhow::Result<()> {
+        let passive = |temp| {
             [
                 ("temp", temp),
                 ("trip_point_0_type", "passive"),
                 ("trip_point_0_temp", "95000"),
             ]
         };
-        // Reading hwmon fails, because it is a file.
-        let hwmon = tempfile::NamedTempFile::new()?;
-        let hot = sysfs(&[("thermal_zone0", &zone("95000"))])?;
-        fix_trips(&hot)?;
-        assert_eq!(
-            heat_in(hot.path(), hwmon.path())?,
-            heat_of(Some(true), None)
-        );
-        let overheating = sysfs(&[(
-            "thermal_zone0",
-            &[
-                ("temp", "105000"),
+        let critical = |temp| {
+            [
+                ("temp", temp),
                 ("trip_point_0_type", "critical"),
                 ("trip_point_0_temp", "105000"),
-            ],
-        )])?;
-        fix_trips(&overheating)?;
-        assert_eq!(
-            heat_in(overheating.path(), hwmon.path())?,
-            heat_of(None, Some(true))
-        );
-        let normal = sysfs(&[("thermal_zone0", &zone("60000"))])?;
-        fix_trips(&normal)?;
-        assert!(matches!(
-            heat_in(normal.path(), hwmon.path()),
-            Err(SysfsError::Read { path, .. }) if path == hwmon.path()
-        ));
+            ]
+        };
+        let controller = sysfs(&[("hwmon0", &cros_ec("60000"))])?;
+        // Reading it fails, because it is a file.
+        let broken = tempfile::NamedTempFile::new()?;
+        for (zone, zones_only, both) in [
+            (
+                passive("60000"),
+                heat_of(Some(false), None),
+                heat_of(Some(false), None),
+            ),
+            (
+                passive("95000"),
+                heat_of(Some(true), None),
+                heat_of(Some(true), None),
+            ),
+            // The controller holds the only too-hot limit, and awake still finds it.
+            (
+                critical("60000"),
+                heat_of(None, Some(false)),
+                heat_of(Some(false), Some(false)),
+            ),
+            (
+                critical("105000"),
+                heat_of(None, Some(true)),
+                heat_of(Some(false), Some(true)),
+            ),
+        ] {
+            let zones = sysfs(&[("thermal_zone0", &zone)])?;
+            fix_trips(&zones)?;
+            assert_eq!(zones_heat(zones.path())?, zones_only, "{zone:?}");
+            assert_eq!(heat_in(zones.path(), controller.path())?, both, "{zone:?}");
+            assert!(
+                matches!(
+                    heat_in(zones.path(), broken.path()),
+                    Err(SysfsError::Read { path, .. }) if path == broken.path()
+                ),
+                "{zone:?}"
+            );
+        }
         Ok(())
     }
 

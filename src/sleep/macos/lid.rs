@@ -4,43 +4,31 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
-use thiserror::Error;
+use crate::system::display::{DisplayError, external_while_closed, has_external_display};
+use crate::system::{Platform, lid, pmset};
 
-use crate::system::command::{self, CommandError};
-use crate::system::lid::{self, LidError};
-use crate::system::{Platform, pmset};
-
-const SYSTEM_PROFILER: &str = "/usr/sbin/system_profiler";
-const DISPLAYS: &str = "SPDisplaysDataType";
-
-/// How often to look for an external display while the lid stays closed. `system_profiler` takes
-/// about twenty times as long as `ioreg`.
+/// How often to look for an external display while the lid stays closed, because
+/// [`has_external_display`] is slow.
 const DISPLAYS_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Error)]
-pub(crate) enum DisplayError {
-    #[error(transparent)]
-    Lid(#[from] LidError),
-
-    #[error(transparent)]
-    Run(#[from] CommandError),
-
-    #[error("`system_profiler {DISPLAYS}` printed invalid JSON")]
-    Json(#[source] serde_json::Error),
-
-    #[error("can't find the displays in the output of `system_profiler {DISPLAYS}`")]
-    Displays,
-}
-
+/// What [`Lid::watch`] last saw. It reads the lid each time, but looks for an external display
+/// only every [`DISPLAYS_INTERVAL`], so `External` and `Off` can be that old.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
+pub(crate) enum Seen {
     Open,
     /// Closed, with an external display in use at this time.
     External(Instant),
     /// Closed, with no external display in use at this time. awake has turned the display off,
     /// and leaves it alone after that, so a screen sharing session can wake it.
     Off(Instant),
+}
+
+/// When [`Lid::watch`] looks for an external display while the lid stays closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Every [`DISPLAYS_INTERVAL`].
+    WhenDue,
+    Now,
 }
 
 #[derive(Debug)]
@@ -58,34 +46,44 @@ impl Lid {
 
     /// Turns the display off once each time the lid closes or the external display goes away.
     /// Returns whether it did.
-    pub(crate) fn watch(&mut self) -> Result<bool, DisplayError> {
+    pub(crate) fn watch(&mut self, look: Look) -> Result<bool, DisplayError> {
         let closed = lid::is_closed(Platform::MacOs)?;
         let now = Instant::now();
-        if !self.should_look(closed, now) {
+        if !self.should_look(closed, look, now) {
             return Ok(false);
         }
-        if !self.should_turn_off(has_external_display()?, now) {
-            return Ok(false);
-        }
-        // The lid may have opened while `system_profiler` ran.
-        if !lid::is_closed(Platform::MacOs)? {
+        let Some(external) = external_while_closed()? else {
             self.seen = Seen::Open;
+            return Ok(false);
+        };
+        if !self.should_turn_off(external, now) {
             return Ok(false);
         }
         pmset::run(&["displaysleepnow"])?;
         Ok(true)
     }
 
+    pub(crate) fn seen(&self) -> Seen {
+        self.seen
+    }
+
+    pub(crate) fn display_in_use(&self) -> bool {
+        match self.seen {
+            Seen::Open | Seen::External(_) => true,
+            Seen::Off(_) => false,
+        }
+    }
+
     /// Records whether the lid is `closed`, and returns whether to look for an external display
     /// now.
-    fn should_look(&mut self, closed: bool, now: Instant) -> bool {
+    fn should_look(&mut self, closed: bool, look: Look, now: Instant) -> bool {
         if !closed {
             self.seen = Seen::Open;
             return false;
         }
-        match self.seen {
-            Seen::Open => true,
-            Seen::External(at) | Seen::Off(at) => {
+        match (self.seen, look) {
+            (Seen::Open, _) | (Seen::External(_) | Seen::Off(_), Look::Now) => true,
+            (Seen::External(at) | Seen::Off(at), Look::WhenDue) => {
                 now.saturating_duration_since(at) >= DISPLAYS_INTERVAL
             }
         }
@@ -104,147 +102,51 @@ impl Lid {
     }
 }
 
-fn has_external_display() -> Result<bool, DisplayError> {
-    parse_external(&command::output(SYSTEM_PROFILER, &[DISPLAYS, "-json"])?)
-}
-
-/// Whether `system_profiler` lists a display in use that isn't built in. It lists the displays
-/// under each graphics card, and leaves the built-in one out once the lid is closed and another
-/// display is in use.
-fn parse_external(output: &str) -> Result<bool, DisplayError> {
-    let report: Value = serde_json::from_str(output).map_err(DisplayError::Json)?;
-    let cards = report
-        .get(DISPLAYS)
-        .and_then(Value::as_array)
-        .ok_or(DisplayError::Displays)?;
-    let mut external = false;
-    for card in cards {
-        let card = card.as_object().ok_or(DisplayError::Displays)?;
-        // A graphics card with no display in use has no list.
-        let Some(displays) = card.get("spdisplays_ndrvs") else {
-            continue;
-        };
-        for display in displays.as_array().ok_or(DisplayError::Displays)? {
-            let display = display.as_object().ok_or(DisplayError::Displays)?;
-            external |= is_in_use(display)? && !is_built_in(display)?;
-        }
-    }
-    Ok(external)
-}
-
-/// Some Macs also list each empty connector as a display.
-fn is_in_use(display: &Map<String, Value>) -> Result<bool, DisplayError> {
-    Ok(
-        text(display, "spdisplays_status")? != Some("spdisplays_not_connected")
-            && text(display, "spdisplays_online")? != Some("spdisplays_no"),
-    )
-}
-
-fn is_built_in(display: &Map<String, Value>) -> Result<bool, DisplayError> {
-    Ok(
-        text(display, "spdisplays_connection_type")? == Some("spdisplays_internal")
-            || text(display, "spdisplays_display_type")?
-                .is_some_and(|kind| kind.starts_with("spdisplays_built-in")),
-    )
-}
-
-fn text<'a>(display: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, DisplayError> {
-    display
-        .get(key)
-        .map(|value| value.as_str().ok_or(DisplayError::Displays))
-        .transpose()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `system_profiler SPDisplaysDataType -json` with `displays` under one graphics card.
-    fn profile(displays: &str) -> String {
-        format!(
-            r#"{{"SPDisplaysDataType": [
-                {{"_name": "Apple M3 Pro", "spdisplays_ndrvs": [{displays}]}}
-            ]}}"#
-        )
-    }
-
-    const BUILT_IN: &str = r#"{
-        "_name": "Color LCD",
-        "spdisplays_connection_type": "spdisplays_internal",
-        "spdisplays_display_type": "spdisplays_built-in-liquid-retina-xdr",
-        "spdisplays_online": "spdisplays_yes"
-    }"#;
-    const EMPTY_CONNECTOR: &str = r#"{
-        "_name": "spdisplays_display_connector",
-        "spdisplays_status": "spdisplays_not_connected"
-    }"#;
-    const MONITOR: &str = r#"{
-        "_name": "BenQ RD280UG",
-        "spdisplays_main": "spdisplays_yes",
-        "spdisplays_online": "spdisplays_yes"
-    }"#;
-
-    #[test]
-    fn finds_an_external_display() -> anyhow::Result<()> {
-        assert!(parse_external(&profile(MONITOR))?);
-        assert!(parse_external(&profile(&format!("{BUILT_IN}, {MONITOR}")))?);
-        assert!(!parse_external(&profile(BUILT_IN))?);
-        assert!(!parse_external(&profile(&format!(
-            "{BUILT_IN}, {EMPTY_CONNECTOR}"
-        )))?);
-        assert!(!parse_external(&profile(""))?);
-        assert!(!parse_external(
-            r#"{"SPDisplaysDataType": [{"_name": "Apple M3 Pro"}]}"#
-        )?);
-        assert!(matches!(parse_external("{}"), Err(DisplayError::Displays)));
-        for malformed in [
-            r#"{"SPDisplaysDataType": [null]}"#,
-            r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": "none"}]}"#,
-            r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": [null]}]}"#,
-            r#"{"SPDisplaysDataType": [{"spdisplays_ndrvs": [{"spdisplays_online": 1}]}]}"#,
-        ] {
-            assert!(
-                matches!(parse_external(malformed), Err(DisplayError::Displays)),
-                "{malformed}"
-            );
-        }
-        assert!(matches!(
-            parse_external("Displays:"),
-            Err(DisplayError::Json(_))
-        ));
-        Ok(())
-    }
 
     #[test]
     fn looks_for_an_external_display_only_when_needed() {
         let start = Instant::now();
         let later = |seconds| start + Duration::from_secs(seconds);
+        let due = Look::WhenDue;
         let mut lid = Lid { seen: Seen::Open };
-        assert!(!lid.should_look(false, start));
-        assert!(lid.should_look(true, start));
+        assert!(!lid.should_look(false, due, start));
+        assert!(!lid.should_look(false, Look::Now, start));
+        assert!(lid.should_look(true, due, start));
 
         // While the lid stays closed, awake looks again later, in case a display comes or goes.
         for seen in [Seen::External(start), Seen::Off(start)] {
             lid.seen = seen;
-            assert!(!lid.should_look(true, later(29)));
-            assert!(lid.should_look(true, later(30)));
+            assert!(!lid.should_look(true, due, later(29)));
+            assert!(lid.should_look(true, Look::Now, later(29)));
+            assert!(lid.should_look(true, due, later(30)));
         }
 
-        assert!(!lid.should_look(false, later(31)));
+        assert!(!lid.should_look(false, due, later(31)));
         assert_eq!(lid.seen, Seen::Open);
-        assert!(lid.should_look(true, later(32)));
+        assert!(lid.should_look(true, due, later(32)));
     }
 
     #[test]
     fn turns_the_display_off_once_until_a_display_comes_and_goes() {
         let now = Instant::now();
         let mut lid = Lid { seen: Seen::Open };
+        assert!(lid.display_in_use());
         assert!(lid.should_turn_off(false, now));
+        assert_eq!(lid.seen(), Seen::Off(now));
+        assert!(!lid.display_in_use());
         // It is off already, so awake leaves it alone.
         assert!(!lid.should_turn_off(false, now));
         assert!(!lid.should_turn_off(true, now));
-        assert_eq!(lid.seen, Seen::External(now));
+        assert_eq!(lid.seen(), Seen::External(now));
+        assert!(lid.display_in_use());
         // The external display went away with the lid still closed.
         assert!(lid.should_turn_off(false, now));
+        assert_eq!(lid.seen(), Seen::Off(now));
+        // The lid opened.
+        assert!(!lid.should_look(false, Look::WhenDue, now));
+        assert_eq!(lid.seen(), Seen::Open);
     }
 }
