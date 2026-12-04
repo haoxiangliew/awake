@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::Instant;
 
+use super::front::FrontKeys;
 use super::resume::{self, Resume};
 use super::signals::Wake;
 use super::terminal::{DISPLAY_KEY, Keys, Terminal};
@@ -16,13 +17,19 @@ use crate::system::{command, write_stalls};
 
 #[derive(Debug)]
 pub(super) struct Controls {
-    /// `None` without a terminal, or once it is gone.
-    terminal: Option<Terminal>,
+    input: Option<Input>,
     reporter: Option<Reporter>,
     display_on: Option<DisplayOn>,
     /// Whether `--display` turned the display on. Only then does awake fail if the display
     /// can't stay on.
     promised: bool,
+}
+
+#[derive(Debug)]
+enum Input {
+    Terminal(Terminal),
+    /// The awake that started this one as root, which reads the terminal.
+    Front(FrontKeys),
 }
 
 #[derive(Debug)]
@@ -42,17 +49,20 @@ enum Kept {
 impl Controls {
     /// Reads keys from here on, if awake is the foreground job of a terminal.
     pub(super) fn new(args: &Awake) -> Self {
-        let mut terminal = Terminal::open(&format!("{DISPLAY_KEY} key"));
-        let reporter = if args.report_state {
-            Some(Reporter::Front)
+        let (input, reporter) = if args.report_state {
+            (FrontKeys::new().map(Input::Front), Some(Reporter::Front))
         } else {
-            Resume::new().map(Reporter::Awake)
+            let mut terminal = Terminal::open(&format!("{DISPLAY_KEY} key"));
+            if let Some(terminal) = &mut terminal {
+                terminal.read_keys();
+            }
+            (
+                terminal.map(Input::Terminal),
+                Resume::new().map(Reporter::Awake),
+            )
         };
-        if let Some(terminal) = &mut terminal {
-            terminal.read_keys();
-        }
         Self {
-            terminal,
+            input,
             reporter,
             display_on: None,
             promised: false,
@@ -60,9 +70,11 @@ impl Controls {
     }
 
     fn has_keys(&self) -> bool {
-        self.terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.keys().is_some())
+        match &self.input {
+            Some(Input::Terminal(terminal)) => terminal.keys().is_some(),
+            Some(Input::Front(keys)) => keys.is_on(),
+            None => false,
+        }
     }
 
     /// What the display key does now. `None` if it doesn't work.
@@ -78,26 +90,45 @@ impl Controls {
     /// Readable once a key is pressed. Starts to read keys if awake started in the background and
     /// is the foreground job now.
     pub(super) fn keys(&mut self) -> Option<BorrowedFd<'_>> {
-        if self.terminal.as_mut()?.read_keys()
-            && let Some(help) = self.key_help()
-        {
-            report(Tone::Plain, help);
+        let started = match self.input.as_mut()? {
+            Input::Terminal(terminal) => terminal.read_keys(),
+            Input::Front(_) => false,
+        };
+        if started {
+            self.report_key_help();
         }
-        self.terminal.as_ref()?.keys()
+        match self.input.as_ref()? {
+            Input::Terminal(terminal) => terminal.keys(),
+            Input::Front(keys) => Some(keys.keys()),
+        }
     }
 
     /// Call it once [`keys`](Self::keys) is readable.
     pub(super) fn take_keys(&mut self, watch: &Watch<'_>) -> Result<Option<Stop>, Error> {
-        let Some(terminal) = &mut self.terminal else {
-            return Ok(None);
+        let (keys, started) = match &mut self.input {
+            None => return Ok(None),
+            Some(Input::Terminal(terminal)) => (terminal.take_keys(), false),
+            Some(Input::Front(keys)) => {
+                let was_on = keys.is_on();
+                (keys.take(), !was_on && keys.is_on())
+            }
         };
-        match terminal.take_keys() {
+        if started {
+            self.report_key_help();
+        }
+        match keys {
             Keys::Pressed(presses) if presses % 2 == 1 => self.switch_display(watch),
             Keys::Pressed(_) => Ok(None),
             Keys::Closed => {
-                self.terminal = None;
+                self.input = None;
                 Ok(None)
             }
+        }
+    }
+
+    fn report_key_help(&self) {
+        if let Some(help) = self.key_help() {
+            report(Tone::Plain, help);
         }
     }
 
@@ -300,7 +331,7 @@ mod tests {
 
     fn controls(display_on: Option<DisplayOn>, promised: bool) -> Controls {
         Controls {
-            terminal: None,
+            input: None,
             reporter: None,
             display_on,
             promised,

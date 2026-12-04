@@ -80,6 +80,17 @@ pub(crate) enum Wake {
     Timeout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeBoth {
+    Signal(Signal),
+    /// Which of the two files are readable, or closed. At least one is.
+    Ready {
+        first: bool,
+        second: bool,
+    },
+    Timeout,
+}
+
 impl StopSignals {
     /// Once this returns, the stop signals no longer kill awake, so it must stop on
     /// [`Wake::Signal`].
@@ -124,21 +135,47 @@ impl StopSignals {
         other: Option<BorrowedFd<'_>>,
         timeout: Duration,
     ) -> Result<Wake, SignalsError> {
+        Ok(match self.wait_both(other, None, timeout)? {
+            WakeBoth::Signal(signal) => Wake::Signal(signal),
+            WakeBoth::Ready { .. } => Wake::Ready,
+            WakeBoth::Timeout => Wake::Timeout,
+        })
+    }
+
+    /// Like [`wait`](Self::wait), for two files.
+    pub(crate) fn wait_both(
+        &self,
+        first: Option<BorrowedFd<'_>>,
+        second: Option<BorrowedFd<'_>>,
+        timeout: Duration,
+    ) -> Result<WakeBoth, SignalsError> {
         if let Some(signal) = self.recorded() {
-            return Ok(Wake::Signal(signal));
+            return Ok(WakeBoth::Signal(signal));
         }
         let timeout =
             Timespec::try_from(timeout).map_err(|err| SignalsError::Wait(io::Error::other(err)))?;
+        let others = [first, second];
         let mut fds: Vec<PollFd<'_>> = std::iter::once(PollFd::new(&self.socket, PollFlags::IN))
-            .chain(other.map(|other| PollFd::from_borrowed_fd(other, PollFlags::IN)))
+            .chain(
+                others
+                    .iter()
+                    .flatten()
+                    .map(|&other| PollFd::from_borrowed_fd(other, PollFlags::IN)),
+            )
             .collect();
         poll_through_interrupts(&mut fds, &timeout).map_err(SignalsError::Wait)?;
-        Ok(if fds.first().is_some_and(is_set) {
-            Wake::Signal(self.recorded().ok_or(SignalsError::Unrecorded)?)
-        } else if fds.get(1).is_some_and(is_set) {
-            Wake::Ready
+        let mut set = fds.iter().map(is_set);
+        if set.next() == Some(true) {
+            return Ok(WakeBoth::Signal(
+                self.recorded().ok_or(SignalsError::Unrecorded)?,
+            ));
+        }
+        // Only the files that were polled have a result.
+        let [first, second] = others.map(|other| other.is_some() && set.next() == Some(true));
+        Ok(if first || second {
+            WakeBoth::Ready { first, second }
         } else {
-            Wake::Timeout
+            WakeBoth::Timeout
         })
     }
 }
@@ -177,6 +214,26 @@ mod tests {
         assert_eq!(signals.wait(Some(reader.as_fd()), SHORT)?, Wake::Timeout);
         writer.write_all(b"\n")?;
         assert_eq!(signals.wait(Some(reader.as_fd()), SHORT)?, Wake::Ready);
+
+        assert_eq!(
+            signals.wait_both(None, Some(reader.as_fd()), SHORT)?,
+            WakeBoth::Ready {
+                first: false,
+                second: true
+            }
+        );
+        let (idle, _idle_writer) = UnixStream::pair()?;
+        assert_eq!(
+            signals.wait_both(Some(reader.as_fd()), Some(idle.as_fd()), SHORT)?,
+            WakeBoth::Ready {
+                first: true,
+                second: false
+            }
+        );
+        assert_eq!(
+            signals.wait_both(None, Some(idle.as_fd()), SHORT)?,
+            WakeBoth::Timeout
+        );
 
         signal_hook::low_level::raise(SIGUSR1)?;
         let usr1 = Wake::Signal(Signal(SIGUSR1));

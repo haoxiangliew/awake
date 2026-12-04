@@ -5,6 +5,9 @@
 //! read sends SIGTTIN, which stops awake, and a change of the terminal's modes sends SIGTTOU,
 //! which suspends it.
 //!
+//! On macOS, the [front](super::front) reads the keys, because `sudo` runs the root awake in the
+//! background of a terminal of its own.
+//!
 //! awake opens the terminal itself, without blocking. Its signal handlers restart a blocked read
 //! or write, so a blocked one would keep awake from stopping and from checking its limits.
 //!
@@ -55,7 +58,7 @@ pub(crate) struct Terminal {
 pub(crate) enum Keys {
     /// How many times the display key was pressed.
     Pressed(usize),
-    /// The terminal is gone, or can't be read.
+    /// The terminal or the front is gone, or can't be read.
     Closed,
 }
 
@@ -92,13 +95,28 @@ impl Terminal {
         in_foreground(&self.tty) == Some(true)
     }
 
+    /// Whether awake reads keys from it, now or once it is the foreground job.
+    pub(crate) fn has_input(&self) -> bool {
+        self.input
+    }
+
+    /// Whether [`read_keys`](Self::read_keys) would start now, as far as awake can tell without
+    /// changing the modes.
+    pub(crate) fn can_read_keys(&self) -> bool {
+        self.may_start() && self.modes().is_ok()
+    }
+
+    fn may_start(&self) -> bool {
+        self.input && self.saved.is_none() && self.is_foreground()
+    }
+
     /// Starts to read each key as it is pressed, without echo, if awake is the foreground job.
     /// Signal keys such as Ctrl-C still work. Returns whether it started now, so call it again
     /// for an awake that started in the background.
     ///
     /// If the terminal can't do that, this warns once and doesn't try again.
     pub(crate) fn read_keys(&mut self) -> bool {
-        if !self.input || self.saved.is_some() || !self.is_foreground() {
+        if !self.may_start() {
             return false;
         }
         match self.set_modes() {
@@ -117,10 +135,16 @@ impl Terminal {
         }
     }
 
+    /// The modes now, if awake can wait for keys.
+    fn modes(&self) -> io::Result<Termios> {
+        let modes = tcgetattr(&self.tty)?;
+        can_poll(&self.tty)?;
+        Ok(modes)
+    }
+
     /// Returns the modes to restore.
     fn set_modes(&self) -> io::Result<Termios> {
-        let saved = tcgetattr(&self.tty)?;
-        can_poll(&self.tty)?;
+        let saved = self.modes()?;
         let mut keys = saved.clone();
         keys.local_modes
             .remove(LocalModes::ICANON | LocalModes::ECHO);
