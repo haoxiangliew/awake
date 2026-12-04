@@ -31,7 +31,7 @@ const PMSET_SWITCH: Switch<'static> = Switch {
 };
 
 pub(crate) const RESTORE_HINT: &str =
-    "sleep may still be disabled · run `sudo awake --restore` to retry";
+    "sleep may still be disabled · run `awake --restore` to retry";
 
 #[derive(Debug, Error)]
 pub(crate) enum PmsetError {

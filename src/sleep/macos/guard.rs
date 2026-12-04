@@ -11,7 +11,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 
 use super::PmsetError;
 use super::lock::RunLock;
-use crate::system::command::{self, Stderr};
+use crate::system::command::{self, RESUME_TOKEN, Stderr};
 
 /// The guard script. `$1` and `$2` are the query, and the rest is the switch, which takes `1` or
 /// `0`. The script runs the switch with `1` and writes a newline to its socket. It then reads the
@@ -179,6 +179,7 @@ impl Guard {
             .args(switch.query)
             .arg(switch.program)
             .args(switch.args)
+            .env_remove(RESUME_TOKEN)
             .stdin(OwnedFd::from(stdin))
             .stdout(lock)
             .stderr(Stdio::piped())

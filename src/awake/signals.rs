@@ -44,6 +44,13 @@ pub(crate) enum SignalsError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Signal(c_int);
 
+impl Signal {
+    /// Whether the terminal sends it when it ends, rather than someone asking awake to stop.
+    pub(crate) fn ends_terminal(self) -> bool {
+        matches!(self.0, SIGHUP | SIGTERM)
+    }
+}
+
 impl fmt::Display for Signal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {

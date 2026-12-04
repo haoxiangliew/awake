@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use super::linux::{InhibitError, Inhibitor, Lock, Pending};
 use crate::system::Platform;
-use crate::system::command::{self, Stderr};
+use crate::system::command::{self, RESUME_TOKEN, Stderr};
 
 const CAFFEINATE: &str = "/usr/bin/caffeinate";
 
@@ -52,6 +52,7 @@ fn caffeinate(mut command: Command) -> Result<Child, KeepOnError> {
         .arg("-d")
         .arg("-w")
         .arg(std::process::id().to_string())
+        .env_remove(RESUME_TOKEN)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

@@ -1,23 +1,35 @@
-//! The display key.
+//! The display key and the resume record.
 
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::time::Instant;
 
+use super::resume::{self, Resume};
 use super::signals::Wake;
 use super::terminal::{DISPLAY_KEY, Keys, Terminal};
 use super::{Error, Stop, Watch, next_wait};
+use crate::cli::{Awake, DisplayMode};
 use crate::sleep::display::{self, DisplayOn, KeepOnError, KeepingOn};
 use crate::sleep::linux::InhibitError;
-use crate::system::command;
 use crate::system::report::{Chain, Tone, report};
+use crate::system::{command, write_stalls};
 
 #[derive(Debug)]
 pub(super) struct Controls {
     /// `None` without a terminal, or once it is gone.
     terminal: Option<Terminal>,
+    reporter: Option<Reporter>,
     display_on: Option<DisplayOn>,
     /// Whether `--display` turned the display on. Only then does awake fail if the display
     /// can't stay on.
     promised: bool,
+}
+
+#[derive(Debug)]
+enum Reporter {
+    Awake(Resume),
+    /// The awake that started this one as root. This one writes its resume state to stdout.
+    Front,
 }
 
 #[derive(Debug)]
@@ -29,13 +41,19 @@ enum Kept {
 
 impl Controls {
     /// Reads keys from here on, if awake is the foreground job of a terminal.
-    pub(super) fn new() -> Self {
-        let mut terminal = Terminal::open();
+    pub(super) fn new(args: &Awake) -> Self {
+        let mut terminal = Terminal::open(&format!("{DISPLAY_KEY} key"));
+        let reporter = if args.report_state {
+            Some(Reporter::Front)
+        } else {
+            Resume::new().map(Reporter::Awake)
+        };
         if let Some(terminal) = &mut terminal {
             terminal.read_keys();
         }
         Self {
             terminal,
+            reporter,
             display_on: None,
             promised: false,
         }
@@ -83,9 +101,12 @@ impl Controls {
         }
     }
 
-    /// For `--display`.
     pub(super) fn start_display(&mut self, watch: &Watch<'_>) -> Result<Option<Stop>, Error> {
-        self.turn_on(watch, true)
+        match watch.args.display {
+            DisplayMode::Off => Ok(None),
+            DisplayMode::On => self.turn_on(watch, false),
+            DisplayMode::Required => self.turn_on(watch, true),
+        }
     }
 
     fn switch_display(&mut self, watch: &Watch<'_>) -> Result<Option<Stop>, Error> {
@@ -97,7 +118,7 @@ impl Controls {
             Tone::Plain,
             format_args!("display may sleep{}", self.hint(" keeps it on")),
         );
-        Ok(None)
+        Ok(self.report_resume(watch))
     }
 
     /// `promised` is whether `--display` asks for it. Otherwise a display that can't stay on is
@@ -111,7 +132,7 @@ impl Controls {
                     Tone::Good,
                     format_args!("display stays on{}", self.hint(" lets it sleep")),
                 );
-                Ok(None)
+                Ok(self.report_resume(watch))
             }
             Kept::Stopped(stop) => Ok(Some(stop)),
             Kept::Failed(err) if promised => Err(Error::KeepOn(err)),
@@ -143,16 +164,54 @@ impl Controls {
         Ok(())
     }
 
-    /// `stop` is `None` if awake failed. awake reports that failure, so this doesn't check the
-    /// display.
+    /// Stops an awake that runs as root once the awake that started it is gone.
+    pub(super) fn report_resume(&mut self, watch: &Watch<'_>) -> Option<Stop> {
+        let reporter = self.reporter.as_mut()?;
+        let left = watch
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let min = watch.args.min_battery;
+        let (min_battery, max_drain) = watch
+            .drain
+            .as_ref()
+            .map_or((min, None), |drain| drain.resumed(min));
+        let display = match (&self.display_on, self.promised) {
+            (None, _) => DisplayMode::Off,
+            (Some(_), false) => DisplayMode::On,
+            (Some(_), true) => DisplayMode::Required,
+        };
+        let lasted = watch.lasted(Instant::now());
+        let limits = resume::limits(watch.args, min_battery, max_drain, left, lasted, display);
+        let state = limits.resume_state();
+        match reporter {
+            Reporter::Awake(resume) => {
+                resume.send(&state);
+                None
+            }
+            Reporter::Front => {
+                (!write_state(io::stdout().lock(), &state)).then_some(Stop::FrontGone)
+            }
+        }
+    }
+
+    /// Call it after awake has unblocked sleep. `stop` is `None` if awake failed. awake reports
+    /// that failure, so this doesn't check the display.
     ///
     /// After a stop, this checks the display once more, because the last check may be 30 seconds
     /// old.
     pub(super) fn end(mut self, stop: Option<&Stop>) -> Result<(), Error> {
-        match stop {
+        let checked = match stop {
             Some(_) => self.check_display(),
             None => Ok(()),
+        };
+        self.display_on = None;
+        if let Some(Reporter::Awake(resume)) = self.reporter {
+            resume.finish(match stop {
+                Some(Stop::Signal(signal)) => Some(*signal),
+                Some(_) | None => None,
+            });
         }
+        checked
     }
 
     fn hint(&self, then: &str) -> String {
@@ -162,6 +221,13 @@ impl Controls {
             String::new()
         }
     }
+}
+
+/// Writes `state` for the awake that started this one. False if that awake is gone, or has closed
+/// the pipe to stop this one.
+fn write_state(mut out: impl Write + AsFd, state: &str) -> bool {
+    // A full pipe means that awake is suspended, not gone.
+    write_stalls(&out) || writeln!(out, "{state}").and_then(|()| out.flush()).is_ok()
 }
 
 /// On Linux, waits for logind's answer for up to [`command::TIMEOUT`], unless a stop comes first.
@@ -192,16 +258,16 @@ fn keep_on(watch: &Watch<'_>) -> Result<Kept, Error> {
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::super::heat::{HeatPlan, Ignored};
     use super::super::signals::StopSignals;
     use super::*;
-    use crate::cli::Awake;
+    use crate::cli::Lasted;
     use crate::power::percent;
     use crate::system::Platform;
 
-    fn args() -> anyhow::Result<Awake> {
+    fn args(display: DisplayMode) -> anyhow::Result<Awake> {
         Ok(Awake {
             min_battery: percent(20)?,
             max_drain: None,
@@ -209,7 +275,9 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: true,
-            display: true,
+            display,
+            report_state: false,
+            lasted: Lasted::default(),
         })
     }
 
@@ -233,6 +301,7 @@ mod tests {
     fn controls(display_on: Option<DisplayOn>, promised: bool) -> Controls {
         Controls {
             terminal: None,
+            reporter: None,
             display_on,
             promised,
         }
@@ -251,15 +320,20 @@ mod tests {
     #[test]
     fn a_passed_deadline_stops_before_keeping_the_display_on() -> anyhow::Result<()> {
         let (signals, _writer) = StopSignals::fake(None)?;
-        let args = args()?;
         // Keeping the display on would run `systemd-inhibit`, so it fails if this tries.
+        for display in [DisplayMode::On, DisplayMode::Required] {
+            let args = args(display)?;
+            let watch = watch(&signals, &args, Some(Instant::now()));
+            let mut controls = controls(None, false);
+            let started = controls.start_display(&watch)?;
+            assert!(matches!(started, Some(Stop::TimeUp)), "{display:?}");
+            let switched = controls.switch_display(&watch)?;
+            assert!(matches!(switched, Some(Stop::TimeUp)), "{display:?}");
+            assert!(controls.display_on.is_none(), "{display:?}");
+        }
+        let args = args(DisplayMode::Off)?;
         let watch = watch(&signals, &args, Some(Instant::now()));
-        let mut controls = controls(None, false);
-        let started = controls.start_display(&watch)?;
-        assert!(matches!(started, Some(Stop::TimeUp)));
-        let switched = controls.switch_display(&watch)?;
-        assert!(matches!(switched, Some(Stop::TimeUp)));
-        assert!(controls.display_on.is_none());
+        assert!(controls(None, false).start_display(&watch)?.is_none());
         Ok(())
     }
 
@@ -276,7 +350,7 @@ mod tests {
         assert!(promised.display_on.is_none());
         promised.check_display()?;
 
-        // The display key turned it on.
+        // The display key turned it on, also in an awake that was resumed.
         let mut by_key = controls(Some(ended()?), false);
         by_key.check_display()?;
         assert!(by_key.display_on.is_none());
@@ -296,9 +370,28 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_pipe_means_that_the_awake_in_front_is_gone() -> anyhow::Result<()> {
+        let state = "b20_d20_u1800_h300_soff";
+        let (mut reader, writer) = io::pipe()?;
+        assert!(write_state(&writer, state));
+        let mut line = [0; 24];
+        io::Read::read_exact(&mut reader, &mut line)?;
+        assert_eq!(line.strip_suffix(b"\n"), Some(state.as_bytes()));
+        drop(reader);
+        // A child that another test has just started holds the read end until it runs its
+        // program.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while write_state(&writer, state) {
+            anyhow::ensure!(Instant::now() < deadline, "the write still succeeds");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_display_key_ends_what_the_option_promised() -> anyhow::Result<()> {
         let (signals, _writer) = StopSignals::fake(None)?;
-        let args = args()?;
+        let args = args(DisplayMode::Required)?;
         let mut controls = controls(Some(ended()?), true);
         let switched = controls.switch_display(&watch(&signals, &args, None))?;
         assert!(switched.is_none());

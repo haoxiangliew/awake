@@ -2,13 +2,16 @@
 
 mod controls;
 mod error;
+mod front;
 mod heat;
+mod resume;
 mod signals;
 mod terminal;
 
 use std::cell::Cell;
 use std::fmt;
 use std::os::fd::{AsFd as _, BorrowedFd};
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use humantime::format_duration;
@@ -17,7 +20,7 @@ use self::controls::Controls;
 pub(crate) use self::error::Error;
 use self::heat::{Checked, HeatPlan, HeatWatch, Ignored};
 use self::signals::{Signal, StopSignals, Wake};
-use crate::cli::Awake;
+use crate::cli::{Awake, Lasted};
 use crate::power::{self, Percent, PowerStatus, Source};
 use crate::sleep::macos::{Lid, Look};
 use crate::sleep::{self, Blocking, SleepBlock, macos};
@@ -33,11 +36,19 @@ const LID_INTERVAL: Duration = Duration::from_secs(5);
 enum Stop {
     Signal(Signal),
     TimeUp,
-    BatteryLow { charge: Percent, min: Percent },
-    Drained { charge: Percent, lost: Percent },
+    BatteryLow {
+        charge: Percent,
+        min: Percent,
+    },
+    Drained {
+        charge: Percent,
+        lost: Percent,
+    },
     Unplugged(Duration),
     Hot(Duration),
     Overheating,
+    /// Only for an awake that runs as root.
+    FrontGone,
 }
 
 impl fmt::Display for Stop {
@@ -54,6 +65,7 @@ impl fmt::Display for Stop {
             }
             Self::Hot(limit) => write!(f, "too hot for {}", format_duration(*limit)),
             Self::Overheating => f.write_str("overheating"),
+            Self::FrontGone => f.write_str("the awake you started is gone"),
         }
     }
 }
@@ -62,7 +74,7 @@ impl Stop {
     /// A stop that someone asked for is no alarm.
     fn tone(&self) -> Tone {
         match self {
-            Self::Signal(_) | Self::TimeUp => Tone::Strong,
+            Self::Signal(_) | Self::TimeUp | Self::FrontGone => Tone::Strong,
             Self::BatteryLow { .. }
             | Self::Drained { .. }
             | Self::Unplugged(_)
@@ -76,21 +88,41 @@ impl Stop {
 #[derive(Debug, Default)]
 struct Spell {
     since: Cell<Option<Instant>>,
+    /// How long it had lasted when awake was resumed.
+    before: Cell<Duration>,
 }
 
 impl Spell {
+    /// Carries on a spell that had lasted `before` when awake was resumed. The spell ends at
+    /// the first check that finds a break.
+    fn resume(&self, before: Duration) {
+        self.before.set(before);
+    }
+
     fn is_running(&self) -> bool {
-        self.since.get().is_some()
+        self.since.get().is_some() || !self.before.get().is_zero()
+    }
+
+    /// How long it has lasted at `until`. `None` unless it runs.
+    fn lasted(&self, until: Instant) -> Option<Duration> {
+        let since_start = self.since.get().map_or(Duration::ZERO, |since| {
+            until.saturating_duration_since(since)
+        });
+        self.is_running()
+            .then(|| self.before.get().saturating_add(since_start))
     }
 
     fn run(&self, now: Instant) -> Duration {
         let since = self.since.get().unwrap_or(now);
         self.since.set(Some(since));
-        now.saturating_duration_since(since)
+        self.before
+            .get()
+            .saturating_add(now.saturating_duration_since(since))
     }
 
     fn end(&self) {
         self.since.set(None);
+        self.before.set(Duration::ZERO);
     }
 }
 
@@ -115,6 +147,20 @@ impl Drain {
         self.start.set(Some(start));
         let lost = start.checked_sub(charge)?;
         (status.source.may_drain() && lost >= self.limit).then_some(Stop::Drained { charge, lost })
+    }
+
+    /// The `--min-battery` and `--max-drain` that stop a resumed awake at the same charge. `min`
+    /// is the `--min-battery` of this awake.
+    ///
+    /// A resumed awake would count the drain from the charge it starts at. So once awake has
+    /// read a charge, the drain limit becomes a `--min-battery`.
+    fn resumed(&self, min: Percent) -> (Percent, Option<Percent>) {
+        if self.start.get().is_none() {
+            return (min, Some(self.limit));
+        }
+        // `--min-battery` stops awake below its charge, and the drain limit at its charge.
+        let above = |floor: Percent| Percent::capped(floor.get().saturating_add(1));
+        (self.floor(min).map_or(min, above), None)
     }
 
     /// The charge where awake stops. `None` before the first charge, or if `--min-battery` stops
@@ -199,6 +245,21 @@ impl Watch<'_> {
 
     fn unplugged_limit(&self) -> Option<Duration> {
         self.unplugged.as_ref().map(|unplugged| unplugged.limit)
+    }
+
+    fn lasted(&self, now: Instant) -> Lasted {
+        let unplugged = self
+            .unplugged
+            .as_ref()
+            .and_then(|unplugged| unplugged.closed_on_battery.lasted(now));
+        let hot = match &self.heat_plan {
+            HeatPlan::Watched(watch) => watch.hot_for(now),
+            HeatPlan::Ignored | HeatPlan::NoLid | HeatPlan::NoLimits => None,
+        };
+        Lasted {
+            unplugged: unplugged.unwrap_or_default(),
+            hot: hot.unwrap_or_default(),
+        }
     }
 
     fn power(&self, lid: Option<&mut Lid>) -> Result<(PowerStatus, Option<Stop>), Error> {
@@ -351,10 +412,18 @@ impl Watch<'_> {
     }
 }
 
-pub(crate) fn run(args: &Awake) -> Result<(), Error> {
+/// On macOS, an awake that isn't root runs itself as root, and exits like that one.
+pub(crate) fn run(args: &Awake) -> Result<ExitCode, Error> {
+    let platform = Platform::current().ok_or(Error::Unsupported)?;
+    if !platform.has_permissions() {
+        return front::run(true);
+    }
+    keep_awake_until_stop(platform, args).map(|()| ExitCode::SUCCESS)
+}
+
+fn keep_awake_until_stop(platform: Platform, args: &Awake) -> Result<(), Error> {
     // Listen for signals first, so a signal during setup stops awake the normal way.
     let signals = StopSignals::listen()?;
-    let platform = current_platform()?;
 
     // The time awake ran counts from here, like the `--timeout`.
     let started = Instant::now();
@@ -379,10 +448,17 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     } else {
         let heat = power::heat(platform).map_err(Error::Heat)?;
         let in_use = || display::in_use(platform).map_err(Error::InUse);
-        HeatWatch::at_start(heat, args.hot, in_use)?.map_or(HeatPlan::NoLimits, HeatPlan::Watched)
+        let watch = HeatWatch::at_start(heat, args.hot, in_use)?;
+        watch.map_or(HeatPlan::NoLimits, |watch| {
+            watch.resume(args.lasted.hot);
+            HeatPlan::Watched(watch)
+        })
     };
     // Without a lid, the lid is never closed, so the count would never run.
     let unplugged = args.unplugged.filter(|_| has_lid).map(Unplugged::new);
+    if let Some(unplugged) = &unplugged {
+        unplugged.closed_on_battery.resume(args.lasted.unplugged);
+    }
     let watch = Watch {
         platform,
         signals: &signals,
@@ -412,7 +488,7 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
             "sleep already disabled · re-enabled when awake stops",
         );
     }
-    let mut controls = Controls::new();
+    let mut controls = Controls::new(args);
     let stopped = keep_awake(&watch, &mut block, lid, &mut controls);
     let released = block.released();
     // Unblock sleep before anything else, even if waiting failed.
@@ -434,8 +510,12 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
     ended
 }
 
-pub(crate) fn restore() -> Result<(), Error> {
-    match current_platform()? {
+pub(crate) fn restore() -> Result<ExitCode, Error> {
+    let platform = Platform::current().ok_or(Error::Unsupported)?;
+    if !platform.has_permissions() {
+        return front::run(false);
+    }
+    match platform {
         Platform::MacOs => {
             macos::restore().map_err(Error::Restore)?;
             report(Tone::Good, "sleep re-enabled");
@@ -447,16 +527,7 @@ pub(crate) fn restore() -> Result<(), Error> {
             );
         }
     }
-    Ok(())
-}
-
-fn current_platform() -> Result<Platform, Error> {
-    let platform = Platform::current().ok_or(Error::Unsupported)?;
-    if platform.has_permissions() {
-        Ok(platform)
-    } else {
-        Err(Error::NotRoot)
-    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// On Linux, waits for logind's answer, unless a stop comes first.
@@ -508,9 +579,10 @@ fn keep_awake(
     );
     let (tone, power) = describe_power(status);
     report(tone, power);
-    if watch.args.display
-        && let Some(stop) = controls.start_display(watch)?
-    {
+    if let Some(stop) = controls.start_display(watch)? {
+        return Ok(stop);
+    }
+    if let Some(stop) = controls.report_resume(watch) {
         return Ok(stop);
     }
     // The lid watch hasn't looked for a display yet.
@@ -628,6 +700,7 @@ fn watch_block(
         block.check().map_err(Error::check)?;
         let (status, stop) = watch.power(lid.as_mut())?;
         controls.check_display()?;
+        let stop = stop.or_else(|| controls.report_resume(watch));
         if stop.is_none() && status.source != source {
             source = status.source;
             let (tone, change) = power_change(
@@ -712,6 +785,7 @@ fn span(duration: Duration) -> String {
 mod tests {
     use super::heat::HotSpell;
     use super::*;
+    use crate::cli::DisplayMode;
     use crate::power::percent;
 
     const STARTED: &str = concat!(
@@ -730,7 +804,9 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: false,
-            display: false,
+            display: DisplayMode::Off,
+            report_state: false,
+            lasted: Lasted::default(),
         };
         let watch = Watch {
             // Blocking sleep on Linux needs `systemd-inhibit`, so it fails if this tries.
@@ -756,7 +832,9 @@ mod tests {
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(10),
             ignore_heat: false,
-            display: false,
+            display: DisplayMode::Off,
+            report_state: false,
+            lasted: Lasted::default(),
         };
         let on = |source| PowerStatus {
             source,
@@ -823,7 +901,9 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: true,
-            display: false,
+            display: DisplayMode::Off,
+            report_state: false,
+            lasted: Lasted::default(),
         };
         let status = PowerStatus {
             source: Source::Ac,
@@ -913,7 +993,9 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: true,
-            display: false,
+            display: DisplayMode::Off,
+            report_state: false,
+            lasted: Lasted::default(),
         };
         let stops = |start: Option<u8>| -> anyhow::Result<String> {
             let drain = Drain::new(percent(20)?);
@@ -969,7 +1051,9 @@ mod tests {
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(5),
             ignore_heat: false,
-            display: false,
+            display: DisplayMode::Off,
+            report_state: false,
+            lasted: Lasted::default(),
         };
         let change = |start, drain: Option<&Drain>| -> anyhow::Result<String> {
             let status = on_battery(start)?;
@@ -991,6 +1075,35 @@ mod tests {
             change(85, None)?,
             "on battery power, 85% · stops below 20% or after 30m lid closed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_awake_stops_at_the_same_charge() -> anyhow::Result<()> {
+        let min = percent(20)?;
+        let drain = Drain::new(percent(20)?);
+        // No battery has reported a charge yet, so the drain still counts from the first one.
+        assert_eq!(drain.resumed(min), (min, Some(percent(20)?)));
+        // awake stops at 65%, whatever the charge is when it is resumed.
+        for charge in [85, 79, 90, 70] {
+            assert!(drain.update(on_battery(charge)?).is_none(), "{charge}");
+            assert_eq!(drain.resumed(min), (percent(66)?, None), "{charge}");
+        }
+        assert!(drain.update(on_battery(66)?).is_none());
+        assert!(drain.update(on_battery(65)?).is_some());
+        assert!(on_battery(66)?.below(percent(66)?).is_none());
+        assert!(on_battery(65)?.below(percent(66)?).is_some());
+
+        // `--min-battery` stops awake first, or the battery can't drain this much.
+        for (start, limit) in [(39, 20), (30, 20), (15, 20)] {
+            let drain = Drain::new(percent(limit)?);
+            assert!(drain.update(on_battery(start)?).is_none(), "{start}");
+            assert_eq!(drain.resumed(min), (min, None), "{start}");
+        }
+        // The drain limit stops awake at 20%, and `--min-battery` below 20%.
+        let drain = Drain::new(percent(20)?);
+        assert!(drain.update(on_battery(40)?).is_none());
+        assert_eq!(drain.resumed(min), (percent(21)?, None));
         Ok(())
     }
 
@@ -1040,6 +1153,44 @@ mod tests {
             assert_eq!(stop_at(Source::Battery, true, restart + 69)?, None);
             assert_eq!(stop_at(Source::Battery, true, restart + 70)?, reached);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_awake_carries_on_the_unplugged_count() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let after = |minutes| {
+            start
+                .checked_add(Duration::from_mins(minutes))
+                .ok_or_else(|| anyhow::anyhow!("{minutes} minutes overflow"))
+        };
+        let resumed = || {
+            let unplugged = Unplugged::new(Duration::from_hours(1));
+            unplugged.closed_on_battery.resume(Duration::from_mins(50));
+            unplugged
+        };
+        let stop_at = |unplugged: &Unplugged, source, minutes| -> anyhow::Result<bool> {
+            let stop = unplugged.update(source, || Ok(true), after(minutes)?)?;
+            Ok(stop.is_some())
+        };
+        let lasted = |unplugged: &Unplugged, minutes| -> anyhow::Result<Option<Duration>> {
+            Ok(unplugged.closed_on_battery.lasted(after(minutes)?))
+        };
+
+        let unplugged = resumed();
+        assert_eq!(lasted(&unplugged, 0)?, Some(Duration::from_mins(50)));
+        assert!(!stop_at(&unplugged, Source::Battery, 0)?);
+        assert!(!stop_at(&unplugged, Source::Battery, 9)?);
+        assert_eq!(lasted(&unplugged, 9)?, Some(Duration::from_mins(59)));
+        assert!(stop_at(&unplugged, Source::Battery, 10)?);
+
+        // The computer was plugged in while awake was gone, so the count starts over.
+        let unplugged = resumed();
+        assert!(!stop_at(&unplugged, Source::Ac, 0)?);
+        assert_eq!(lasted(&unplugged, 0)?, None);
+        assert!(!stop_at(&unplugged, Source::Battery, 5)?);
+        assert!(!stop_at(&unplugged, Source::Battery, 64)?);
+        assert!(stop_at(&unplugged, Source::Battery, 65)?);
         Ok(())
     }
 

@@ -67,6 +67,11 @@ impl Percent {
         (value <= Self::MAX).then_some(Self(value))
     }
 
+    /// `value`, or 100% if it is more.
+    pub(crate) fn capped(value: u8) -> Self {
+        Self(value.min(Self::MAX))
+    }
+
     pub(crate) fn get(self) -> u8 {
         self.0
     }
@@ -196,6 +201,14 @@ mod tests {
         assert_eq!(Percent::from_ratio(50, 48), Some(percent(100)?));
         assert_eq!(Percent::from_ratio(0, 48), Some(percent(0)?));
         assert_eq!(Percent::from_ratio(10, 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capped_percent_is_at_most_full() -> anyhow::Result<()> {
+        assert_eq!(Percent::capped(0), percent(0)?);
+        assert_eq!(Percent::capped(100), percent(100)?);
+        assert_eq!(Percent::capped(101), percent(100)?);
         Ok(())
     }
 

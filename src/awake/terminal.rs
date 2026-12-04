@@ -1,17 +1,18 @@
-//! The terminal, which awake reads keys from.
+//! The terminal, which awake reads keys from and sends resume reports to.
 //!
 //! awake reads keys only from the terminal of stdin, because the input of any other terminal
 //! belongs to another program. It reads them only as the foreground job. From the background, a
 //! read sends SIGTTIN, which stops awake, and a change of the terminal's modes sends SIGTTOU,
 //! which suspends it.
 //!
-//! awake opens the terminal itself, without blocking. Its signal handlers restart a blocked read,
-//! so a blocked one would keep awake from stopping and from checking its limits.
+//! awake opens the terminal itself, without blocking. Its signal handlers restart a blocked read
+//! or write, so a blocked one would keep awake from stopping and from checking its limits.
 //!
-//! If awake can't use the terminal, it warns and runs without the display key.
+//! If awake can't use the terminal, it warns and runs without the display key and the resume
+//! report.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,14 @@ use rustix::termios::{
     LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr, ttyname,
 };
 
-use crate::system::in_foreground;
 use crate::system::report::{Tone, report};
+use crate::system::{in_foreground, writable_by, write_stalls};
 
 pub(crate) const DISPLAY_KEY: char = 'd';
+
+/// How long awake waits for a terminal that took only part of a report. A terminal that is
+/// writable takes a report at once, unless it is paused right then.
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long an unfinished escape sequence waits for its rest. A slow link delivers the rest well
 /// within this. Longer, and Escape pressed on its own would swallow the next key.
@@ -57,8 +62,8 @@ pub(crate) enum Keys {
 impl Terminal {
     /// The terminal of stdin, or else of stderr or stdout, opened by name, because macOS can't
     /// poll `/dev/tty`. `None` if none of them is a terminal, or if the open fails, which is a
-    /// warning.
-    pub(crate) fn open() -> Option<Self> {
+    /// warning that `lost` is off, such as `d key`.
+    pub(crate) fn open(lost: &str) -> Option<Self> {
         let stdin = ttyname(io::stdin(), Vec::new()).ok();
         let input = stdin.is_some();
         let name = stdin
@@ -76,10 +81,7 @@ impl Terminal {
             Err(err) => {
                 report(
                     Tone::Warning,
-                    format_args!(
-                        "{DISPLAY_KEY} key off · can't open {}: {err}",
-                        name.to_string_lossy()
-                    ),
+                    format_args!("{lost} off · can't open {}: {err}", name.to_string_lossy()),
                 );
                 None
             }
@@ -158,6 +160,34 @@ impl Terminal {
             }
         }
         Keys::Pressed(self.typed.presses(&keys, Instant::now()))
+    }
+
+    /// Skipped if the write would stall awake. Returns whether all of `sequence` was written.
+    ///
+    /// A terminal that stops taking output partway gets [`SEND_TIMEOUT`] to take the rest. It
+    /// ignores a report that was cut short. With `wait`, a terminal that takes no output gets
+    /// [`SEND_TIMEOUT`] to start too.
+    pub(crate) fn send(&self, sequence: &str, wait: bool) -> bool {
+        let deadline = Instant::now() + SEND_TIMEOUT;
+        if (wait && !writable_by(&self.tty, deadline)) || write_stalls(&self.tty) {
+            return false;
+        }
+        let mut tty = &self.tty;
+        let mut rest = sequence.as_bytes();
+        while !rest.is_empty() {
+            match tty.write(rest) {
+                Ok(0) => return false,
+                Ok(written) => rest = rest.get(written..).unwrap_or_default(),
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if !writable_by(&self.tty, deadline) {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Skipped in the background, where the shell restores the modes it saved for the prompt,

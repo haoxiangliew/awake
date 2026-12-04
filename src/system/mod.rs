@@ -9,7 +9,7 @@
 //! | External display | `system_profiler` | logind's `Docked` through `busctl` |
 //! | Sleep block | `pmset -a disablesleep 1` | logind inhibitor lock through `systemd-inhibit` |
 //! | Display on | `caffeinate -d` | logind idle lock through `systemd-inhibit` |
-//! | Needs root | yes | no, in an active local session |
+//! | Needs root | yes, and runs itself through `sudo` | no, in an active local session |
 //! | Ends on SIGKILL | yes, a guard process re-enables sleep | yes, the lock ends with awake |
 //!
 //! Both implementations compile on macOS and Linux, so their tests run on either system.
@@ -21,6 +21,7 @@ pub(crate) mod pmset;
 pub(crate) mod report;
 
 use std::os::fd::AsFd;
+use std::time::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{geteuid, getpgrp};
@@ -71,13 +72,25 @@ fn suspends(terminal: impl AsFd) -> bool {
 }
 
 fn writable(file: impl AsFd) -> bool {
-    let now = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let mut fds = [PollFd::new(&file, PollFlags::OUT)];
-    // Any event counts, because after an error or a hangup a write fails at once.
-    poll(&mut fds, Some(&now)).is_ok() && fds.iter().any(|fd| !fd.revents().is_empty())
+    writable_by(file, Instant::now())
+}
+
+/// Waits until `file` takes a write. False once `deadline` passes, or if the wait fails. Looks
+/// once even if `deadline` has passed.
+pub(crate) fn writable_by(file: impl AsFd, deadline: Instant) -> bool {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(timeout) = Timespec::try_from(left) else {
+            return false;
+        };
+        let mut fds = [PollFd::new(&file, PollFlags::OUT)];
+        match poll(&mut fds, Some(&timeout)) {
+            // Any event counts, because after an error or a hangup a write fails at once.
+            Ok(_) if fds.iter().any(|fd| !fd.revents().is_empty()) => return true,
+            Ok(_) | Err(rustix::io::Errno::INTR) if !left.is_zero() => {}
+            Ok(_) | Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +122,29 @@ mod tests {
         assert!(write_stalls(&writer));
         reader.read_exact(&mut vec![0; written])?;
         assert!(!write_stalls(&writer));
+        Ok(())
+    }
+
+    #[test]
+    fn waits_for_a_full_pipe_only_until_the_deadline() -> anyhow::Result<()> {
+        use std::io::Write as _;
+        use std::time::Duration;
+
+        let (_reader, mut writer) = std::io::pipe()?;
+        let soon = || Instant::now() + Duration::from_millis(20);
+        assert!(writable_by(&writer, soon()));
+        // A deadline that has passed still takes one look.
+        assert!(writable_by(&writer, Instant::now()));
+        let chunk = [0; 512];
+        let mut written = 0_usize;
+        while writable(&writer) {
+            writer.write_all(&chunk)?;
+            written += chunk.len();
+            anyhow::ensure!(written < 64 << 20, "the pipe never filled");
+        }
+        let started = Instant::now();
+        assert!(!writable_by(&writer, soon()));
+        assert!(started.elapsed() >= Duration::from_millis(20));
         Ok(())
     }
 

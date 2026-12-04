@@ -15,6 +15,11 @@ use thiserror::Error;
 /// sudo, so it never uses the caller's `PATH`. NixOS keeps them in `/run/current-system/sw/bin`.
 pub(crate) const TRUSTED_PATH: &str = "/run/current-system/sw/bin:/usr/bin:/bin";
 
+/// The secret a terminal gives awake to report how to resume it. Only awake reports, so every
+/// process it starts runs without it. Otherwise a child could make the terminal run its own command
+/// after a restart.
+pub(crate) const RESUME_TOKEN: &str = "OSC7577_TOKEN";
+
 /// `pmset` normally takes well under a second.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -80,6 +85,7 @@ fn run_within(
         .and_then(|stdout| Ok((stdout, io::pipe()?)))
         .map_err(|source| spawn_error(&command, source))?;
     let spawned = command
+        .env_remove(RESUME_TOKEN)
         .stdin(stdin)
         .stdout(child_stdout)
         .stderr(child_stderr)

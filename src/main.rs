@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         Run::Restore => awake::restore(),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             report_error(&err);
             if let Some(hint) = err.hint() {

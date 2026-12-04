@@ -11,6 +11,7 @@ Keep a Mac or Linux computer awake, even with the lid closed.
 ```sh
 awake [-b PERCENT] [-d PERCENT] [-t DURATION] [-u DURATION] [--hot DURATION | --ignore-heat]
       [--display]
+awake --resume STATE
 awake --restore
 ```
 
@@ -19,7 +20,8 @@ awake --restore
 awake blocks system sleep, including sleep on lid close. It runs in the foreground until a signal
 or a limit stops it, then re-enables sleep and exits.
 
-macOS needs `sudo`. Linux needs systemd-logind, and root only outside a local session.
+On macOS, awake runs itself as root through `sudo`, which asks for your password. Linux needs
+systemd-logind, and root only outside a local session.
 
 ## Install
 
@@ -44,6 +46,7 @@ Without Nix, run `cargo build --release` with Rust 1.91 or newer. The binary is
 | `--hot DURATION`              | `5m`    | Stop after this long too hot, while no display is in use.                     |
 | `--ignore-heat`               |         | Don't stop for heat.                                                          |
 | `--display`                   |         | Keep the display on too. Press `d` while awake runs to switch.                |
+| `--resume STATE`              |         | Start with the limits in `STATE`. A [terminal](#resume) runs this.            |
 | `--restore`                   |         | Re-enable sleep after awake was killed. Only [macOS](#macos) needs it.        |
 | `-h`, `--help`                |         | Print help.                                                                   |
 | `-V`, `--version`             |         | Print the version.                                                            |
@@ -69,6 +72,29 @@ awake is the foreground job and its standard input is a terminal.
 
 With `--display`, awake exits with an error if the display can't stay on. A `d` key that fails
 only prints a warning.
+
+## Resume
+
+In a terminal with the
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume), such as Rex,
+awake comes back after the terminal restarts. The terminal runs `awake --resume STATE`, such as
+`awake --resume b66_doff_t3960_u1800_h300_soff`. `STATE` holds the limits and how far each count
+has run, so the resumed awake stops at the same charge, and its `--timeout`, `--unplugged` and
+`--hot` counts carry on.
+
+awake doesn't come back once it has stopped, unless SIGHUP or SIGTERM stopped it, which is how a
+terminal ends it.
+
+On macOS, the resumed awake asks for your password again. An awake that you start with
+`sudo awake` isn't resumed.
+
+Rex resumes only commands that a rule trusts. Add this to `~/.config/rex/init.lua`:
+
+```lua
+rex.set("resume.trust.awake", { command = { "awake", "--resume", rex.match.id } })
+```
+
+If you start awake by a path, name that absolute path in the rule in place of `"awake"`.
 
 ## Stopping
 
@@ -122,7 +148,7 @@ disappears while awake runs, awake exits with an error.
 
 awake sets `pmset -a disablesleep 1`, a system-wide setting that outlives the process. A guard
 process sets it back when awake exits, even on SIGKILL. If the guard is killed too, run
-`sudo awake --restore`.
+`awake --restore`.
 
 awake re-enables sleep when it stops, even if sleep was already disabled when it started.
 
@@ -132,6 +158,9 @@ awake turns the display off when the lid is closed and no external display is in
 `--display`.
 
 `--display` runs `caffeinate -d`.
+
+awake runs as two processes: the one you start, and one that runs as root. If the first ends, the
+second stops at its next check.
 
 ## Linux
 

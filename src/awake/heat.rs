@@ -36,17 +36,14 @@ impl HotSpell {
     /// How long the computer has been too hot, up to the cooler readings since. `None` unless it
     /// is too hot.
     fn hot_for(&self, now: Instant) -> Option<Duration> {
-        let since = self.hot.since.get()?;
-        let until = self.cool.since.get().unwrap_or(now);
-        Some(until.saturating_duration_since(since))
+        self.hot.lasted(self.cool.since.get().unwrap_or(now))
     }
 
     /// Whether a hot reading at `now` would stop awake.
     fn is_due(&self, now: Instant) -> bool {
         self.hot
-            .since
-            .get()
-            .is_some_and(|since| now.saturating_duration_since(since) >= self.limit)
+            .lasted(now)
+            .is_some_and(|lasted| lasted >= self.limit)
     }
 
     fn update(&self, hot: bool, now: Instant) -> Option<Stop> {
@@ -141,6 +138,13 @@ impl HeatWatch {
                 spell: HotSpell::new(hot_limit),
                 overheating: overheating.is_some(),
             })),
+        }
+    }
+
+    /// Carries on a `--hot` count that had run for `before` when awake was resumed.
+    pub(super) fn resume(&self, before: Duration) {
+        if let Self::TooHot { spell, .. } = self {
+            spell.hot.resume(before);
         }
     }
 
@@ -274,6 +278,42 @@ mod tests {
         assert_eq!(spell.hot_for(at(150)?), Some(Duration::from_secs(90)));
         spell.update(false, at(180)?);
         assert_eq!(spell.hot_for(at(180)?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_resumed_awake_carries_on_the_hot_count() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let resumed = || {
+            let spell = HotSpell::new(Duration::from_mins(5));
+            spell.hot.resume(Duration::from_mins(4));
+            spell
+        };
+
+        let spell = resumed();
+        assert!(spell.is_hot());
+        assert_eq!(spell.hot_for(start), Some(Duration::from_mins(4)));
+        assert!(spell.update(true, start).is_none());
+        assert!(spell.update(true, later(start, 59)?).is_none());
+        assert!(spell.is_due(later(start, 60)?));
+        assert!(matches!(
+            spell.update(true, later(start, 60)?),
+            Some(Stop::Hot(_))
+        ));
+
+        // The computer has cooled down while awake was gone, so the count starts over.
+        let spell = resumed();
+        assert!(spell.update(false, start).is_none());
+        assert!(spell.update(false, later(start, 59)?).is_none());
+        assert!(spell.is_hot());
+        assert!(spell.update(false, later(start, 60)?).is_none());
+        assert!(!spell.is_hot());
+        assert!(spell.update(true, later(start, 90)?).is_none());
+        assert!(spell.update(true, later(start, 389)?).is_none());
+        assert!(matches!(
+            spell.update(true, later(start, 390)?),
+            Some(Stop::Hot(_))
+        ));
         Ok(())
     }
 

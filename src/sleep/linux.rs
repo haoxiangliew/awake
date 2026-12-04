@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use crate::system::command::{self, Stderr, TRUSTED_PATH};
+use crate::system::command::{self, RESUME_TOKEN, Stderr, TRUSTED_PATH};
 
 const PROGRAM: &str = "systemd-inhibit";
 
@@ -110,6 +110,7 @@ impl Pending {
         let child = command
             .args(lock.args())
             .env("PATH", TRUSTED_PATH)
+            .env_remove(RESUME_TOKEN)
             .stdin(child_stdin)
             .stdout(child_stdout)
             .stderr(Stdio::piped())

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use super::front::FrontError;
 use super::signals::SignalsError;
 use crate::power::{Percent, PowerError};
 use crate::sleep::display::KeepOnError;
@@ -16,8 +17,8 @@ pub(crate) enum Error {
     #[error("awake only supports macOS and Linux")]
     Unsupported,
 
-    #[error("changing sleep settings needs root")]
-    NotRoot,
+    #[error(transparent)]
+    Front(#[from] FrontError),
 
     #[error(transparent)]
     Signals(#[from] SignalsError),
@@ -93,7 +94,6 @@ impl Error {
 
     pub(crate) fn hint(&self) -> Option<&'static str> {
         match self {
-            Self::NotRoot => Some("run the same command with sudo"),
             Self::Overheating => Some("let it cool down, open the lid, or pass --ignore-heat"),
             // A Mac with a lid looks for an external display even with `--ignore-heat`, to turn
             // the display off.
@@ -119,6 +119,7 @@ impl Error {
                  awake with sudo",
             ),
             Self::Unsupported
+            | Self::Front(_)
             | Self::Signals(_)
             | Self::BatteryLow { .. }
             | Self::TimeoutTooLong(_)
