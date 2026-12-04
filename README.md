@@ -10,6 +10,7 @@ Keep a Mac or Linux computer awake, even with the lid closed.
 
 ```sh
 awake [-b PERCENT] [-d PERCENT] [-t DURATION] [-u DURATION] [--hot DURATION | --ignore-heat]
+      [--display]
 awake --restore
 ```
 
@@ -42,6 +43,7 @@ Without Nix, run `cargo build --release` with Rust 1.91 or newer. The binary is
 | `-u`, `--unplugged DURATION`  | `30m`   | Stop after this long on battery power with the lid closed. `off` disables it. |
 | `--hot DURATION`              | `5m`    | Stop after this long too hot, while no display is in use.                     |
 | `--ignore-heat`               |         | Don't stop for heat.                                                          |
+| `--display`                   |         | Keep the display on too. Press `d` while awake runs to switch.                |
 | `--restore`                   |         | Re-enable sleep after awake was killed. Only [macOS](#macos) needs it.        |
 | `-h`, `--help`                |         | Print help.                                                                   |
 | `-V`, `--version`             |         | Print the version.                                                            |
@@ -57,7 +59,16 @@ awake -t 2h30m        # also stop after 2½ hours
 awake -b 40 -t 45m    # stop below 40% on battery power, or after 45 minutes
 awake -d off -u off   # run on battery power until the battery limit
 awake --hot 15m       # stop after 15 minutes too hot
+awake --display       # keep the display on too
 ```
+
+## Display
+
+`--display` keeps the display on while awake runs. Press `d` to switch it. The key works while
+awake is the foreground job and its standard input is a terminal.
+
+With `--display`, awake exits with an error if the display can't stay on. A `d` key that fails
+only prints a warning.
 
 ## Stopping
 
@@ -117,12 +128,16 @@ awake re-enables sleep when it stops, even if sleep was already disabled when it
 
 Only one awake runs at a time. It holds `/var/run/awake.lock`.
 
-awake turns the display off when the lid is closed and no external display is in use.
+awake turns the display off when the lid is closed and no external display is in use, even with
+`--display`.
+
+`--display` runs `caffeinate -d`.
 
 ## Linux
 
-awake holds a systemd-logind inhibitor lock, which blocks sleep, idle actions and the lid switch.
-The lock ends with the process.
+awake holds a systemd-logind inhibitor lock, which blocks sleep and the lid switch. The lock ends
+with the process. `--display` takes a second lock, for idle actions. Not every desktop keeps the
+screen on for it.
 
 A local session needs no root. Other sessions, such as SSH, need `sudo awake`. Where sudo limits
 `PATH`, as on Ubuntu, run `sudo "$(command -v awake)"`.

@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use super::signals::SignalsError;
 use crate::power::{Percent, PowerError};
+use crate::sleep::display::KeepOnError;
 use crate::sleep::linux::{self, InhibitError};
 use crate::sleep::macos::{PmsetError, RESTORE_HINT};
 use crate::sleep::{ReleaseError, SleepError};
@@ -56,6 +57,14 @@ pub(crate) enum Error {
 
     #[error("can't tell whether a display is in use")]
     InUse(#[source] DisplayError),
+
+    /// For `--display`. A failed display key only warns.
+    #[error("can't keep the display on")]
+    KeepOn(#[source] KeepOnError),
+
+    /// Only with `--display`, which promised that the display stays on.
+    #[error("the display may sleep again")]
+    DisplayLost(#[source] KeepOnError),
 
     /// Nothing would re-enable sleep if awake were killed, so awake stops.
     #[error(transparent)]
@@ -120,6 +129,8 @@ impl Error {
             | Self::Lid(_)
             | Self::Display(_)
             | Self::InUse(_)
+            | Self::KeepOn(_)
+            | Self::DisplayLost(_)
             | Self::GuardExited(_)
             | Self::Release(_) => None,
         }

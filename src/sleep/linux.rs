@@ -22,17 +22,35 @@ use crate::system::command::{self, Stderr, TRUSTED_PATH};
 
 const PROGRAM: &str = "systemd-inhibit";
 
-const ARGS: &[&str] = &[
-    "--what=sleep:idle:handle-lid-switch",
-    "--who=awake",
-    "--why=awake is running",
-    "--mode=block",
-    "/bin/sh",
-    "-c",
-    // `cat` must not keep `systemd-inhibit`'s stderr open. Otherwise, if `systemd-inhibit` dies,
-    // reading its stderr waits for `cat`, which waits for awake.
-    "echo && exec cat >/dev/null 2>&1",
-];
+/// What a lock blocks. Each lock is its own `systemd-inhibit`, so awake can drop the idle lock and
+/// keep the sleep lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// Sleep, and suspend on lid close.
+    Sleep,
+    /// Idle actions. Desktops that honor it, such as KDE Plasma, keep the screen on.
+    Idle,
+}
+
+impl Lock {
+    fn args(self) -> [&'static str; 7] {
+        let (what, why) = match self {
+            Self::Sleep => ("--what=sleep:handle-lid-switch", "--why=awake is running"),
+            Self::Idle => ("--what=idle", "--why=awake keeps the display on"),
+        };
+        [
+            what,
+            "--who=awake",
+            why,
+            "--mode=block",
+            "/bin/sh",
+            "-c",
+            // `cat` must not keep `systemd-inhibit`'s stderr open. Otherwise, if
+            // `systemd-inhibit` dies, reading its stderr waits for `cat`, which waits for awake.
+            "echo && exec cat >/dev/null 2>&1",
+        ]
+    }
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum InhibitError {
@@ -85,12 +103,12 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    /// Runs `command`, which must act like `systemd-inhibit`, with [`ARGS`].
-    fn spawn(mut command: Command) -> Result<Self, InhibitError> {
+    /// Runs `command`, which must act like `systemd-inhibit`, with the arguments for `lock`.
+    fn spawn(mut command: Command, lock: Lock) -> Result<Self, InhibitError> {
         let (child_stdin, stdin) = io::pipe().map_err(InhibitError::Spawn)?;
         let (stdout, child_stdout) = io::pipe().map_err(InhibitError::Spawn)?;
         let child = command
-            .args(ARGS)
+            .args(lock.args())
             .env("PATH", TRUSTED_PATH)
             .stdin(child_stdin)
             .stdout(child_stdout)
@@ -163,8 +181,8 @@ pub(crate) struct Inhibitor {
 }
 
 impl Inhibitor {
-    pub(crate) fn start() -> Result<Pending, InhibitError> {
-        Pending::spawn(Command::new(PROGRAM))
+    pub(crate) fn start(lock: Lock) -> Result<Pending, InhibitError> {
+        Pending::spawn(Command::new(PROGRAM), lock)
     }
 
     pub(crate) fn check(&mut self) -> Result<(), InhibitError> {
@@ -236,7 +254,7 @@ mod tests {
     }
 
     fn take(command: Command) -> Result<Inhibitor, InhibitError> {
-        Pending::spawn(command)?.finish()
+        Pending::spawn(command, Lock::Sleep)?.finish()
     }
 
     /// Acts like `systemd-inhibit` granting the lock. It skips the options and runs the command.
@@ -265,9 +283,9 @@ mod tests {
 
     #[test]
     fn readable_only_once_logind_answers() -> anyhow::Result<()> {
-        let unanswered = Pending::spawn(fake("exec sleep 30"))?;
+        let unanswered = Pending::spawn(fake("exec sleep 30"), Lock::Sleep)?;
         assert!(!answers_within(&unanswered, Duration::from_millis(50))?);
-        let granted = Pending::spawn(fake(GRANTS))?;
+        let granted = Pending::spawn(fake(GRANTS), Lock::Sleep)?;
         assert!(answers_within(&granted, Duration::from_secs(5))?);
         granted.finish()?.release()?;
         Ok(())
@@ -276,7 +294,7 @@ mod tests {
     #[test]
     fn dropping_an_unanswered_request_kills_it() -> anyhow::Result<()> {
         let started = Instant::now();
-        drop(Pending::spawn(fake("exec sleep 30"))?);
+        drop(Pending::spawn(fake("exec sleep 30"), Lock::Sleep)?);
         assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
@@ -348,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_failed_systemd_inhibit_that_doesnt_exit_times_out() -> anyhow::Result<()> {
-        let pending = Pending::spawn(fake("exec >&-; exec sleep 30"))?;
+        let pending = Pending::spawn(fake("exec >&-; exec sleep 30"), Lock::Sleep)?;
         let started = Instant::now();
         assert!(matches!(
             pending.finish_within(Duration::from_millis(100)),

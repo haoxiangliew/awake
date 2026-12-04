@@ -93,6 +93,18 @@ impl StopSignals {
         Ok(Self { socket, last })
     }
 
+    /// Listens to no signals, so a signal that another test raises can't wake it. It acts as if
+    /// `signal` had already arrived. Keep the socket's other end for as long as this is used.
+    #[cfg(test)]
+    pub(crate) fn fake(signal: Option<c_int>) -> io::Result<(Self, UnixStream)> {
+        let (socket, writer) = UnixStream::pair()?;
+        let position = STOP.iter().position(|&stop| Some(stop) == signal);
+        let last = Arc::new(AtomicUsize::new(
+            position.map_or(0, |position| position + 1),
+        ));
+        Ok((Self { socket, last }, writer))
+    }
+
     fn recorded(&self) -> Option<Signal> {
         let position = self.last.load(Ordering::SeqCst).checked_sub(1)?;
         STOP.get(position).copied().map(Signal)

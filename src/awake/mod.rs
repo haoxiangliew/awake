@@ -1,8 +1,10 @@
 //! Blocks sleep, waits for a reason to stop, then unblocks sleep.
 
+mod controls;
 mod error;
 mod heat;
 mod signals;
+mod terminal;
 
 use std::cell::Cell;
 use std::fmt;
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use humantime::format_duration;
 
+use self::controls::Controls;
 pub(crate) use self::error::Error;
 use self::heat::{Checked, HeatPlan, HeatWatch, Ignored};
 use self::signals::{Signal, StopSignals, Wake};
@@ -311,22 +314,37 @@ impl Watch<'_> {
         }
     }
 
+    /// Checks every `interval`. Also wakes for a key, which doesn't move the next check.
     fn until_stop(
         &self,
         interval: Duration,
-        mut check: impl FnMut() -> Result<Option<Stop>, Error>,
+        controls: &mut Controls,
+        mut check: impl FnMut(&mut Controls) -> Result<Option<Stop>, Error>,
     ) -> Result<Stop, Error> {
+        let mut next_check = Instant::now() + interval;
         loop {
-            let Some(timeout) = next_wait(self.deadline, interval) else {
+            let until_check = next_check.saturating_duration_since(Instant::now());
+            let Some(timeout) = next_wait(self.deadline, until_check) else {
                 return Ok(Stop::TimeUp);
             };
-            if let Wake::Signal(signal) = self.signals.wait(None, timeout)? {
-                return Ok(Stop::Signal(signal));
+            match self.signals.wait(controls.keys(), timeout)? {
+                Wake::Signal(signal) => return Ok(Stop::Signal(signal)),
+                Wake::Ready => {
+                    if let Some(stop) = controls.take_keys(self)? {
+                        return Ok(stop);
+                    }
+                }
+                Wake::Timeout => {}
             }
             if self.time_is_up() {
                 return Ok(Stop::TimeUp);
             }
-            if let Some(stop) = check()? {
+            // Reached after a key too, so a held key can't put the check off.
+            if Instant::now() < next_check {
+                continue;
+            }
+            next_check = Instant::now() + interval;
+            if let Some(stop) = check(controls)? {
                 return Ok(stop);
             }
         }
@@ -394,20 +412,26 @@ pub(crate) fn run(args: &Awake) -> Result<(), Error> {
             "sleep already disabled · re-enabled when awake stops",
         );
     }
-    let stopped = keep_awake(&watch, &mut block, lid);
+    let mut controls = Controls::new();
+    let stopped = keep_awake(&watch, &mut block, lid, &mut controls);
     let released = block.released();
     // Unblock sleep before anything else, even if waiting failed.
-    if let Err(err) = block.release() {
+    let release = block.release();
+    let ended = controls.end(stopped.as_ref().ok());
+    if let Err(err) = release {
         match &stopped {
             Ok(stop) => report(stop.tone(), stop),
             Err(stopped) => report_error(stopped),
+        }
+        if let Err(ended) = &ended {
+            report_error(ended);
         }
         return Err(err.into());
     }
     let stop = stopped?;
     let ran = span(started.elapsed());
     report(stop.tone(), format_args!("{stop} · ran {ran} · {released}"));
-    Ok(())
+    ended
 }
 
 pub(crate) fn restore() -> Result<(), Error> {
@@ -457,7 +481,12 @@ fn block_sleep(watch: &Watch<'_>) -> Result<Start, Error> {
 /// Logind may take a while to grant the lock, so this reads the power status again. It reads the
 /// heat after the start message, so a report that the computer is too hot follows it, unless a
 /// check reported it while logind decided.
-fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Result<Stop, Error> {
+fn keep_awake(
+    watch: &Watch<'_>,
+    block: &mut SleepBlock,
+    lid: Option<Lid>,
+    controls: &mut Controls,
+) -> Result<Stop, Error> {
     let (status, low) = watch.battery()?;
     if let Some(stop) = low {
         return Ok(stop);
@@ -474,15 +503,21 @@ fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Re
             status,
             &watch.heat_plan,
             ends_at.as_deref(),
+            controls.key_help().as_deref(),
         ),
     );
     let (tone, power) = describe_power(status);
     report(tone, power);
+    if watch.args.display
+        && let Some(stop) = controls.start_display(watch)?
+    {
+        return Ok(stop);
+    }
     // The lid watch hasn't looked for a display yet.
     if let Some(stop) = watch.heat(None)? {
         return Ok(stop);
     }
-    watch_block(watch, block, lid, status.source)
+    watch_block(watch, block, lid, status.source, controls)
 }
 
 /// Lists what stops awake, one per line, such as:
@@ -493,9 +528,11 @@ fn keep_awake(watch: &Watch<'_>, block: &mut SleepBlock, lid: Option<Lid>) -> Re
 ///        at 65%, 20% drained
 ///        after 5m too hot, no display
 ///        when overheating, no display
+/// keys   d keeps the display on
 /// ```
 ///
-/// `ends_at` is the clock time of the `--timeout`.
+/// `ends_at` is the clock time of the `--timeout`. `keys` is what the display key does, if it
+/// works.
 fn start_message(
     args: &Awake,
     drain: Option<&Drain>,
@@ -503,6 +540,7 @@ fn start_message(
     status: PowerStatus,
     heat: &HeatPlan,
     ends_at: Option<&str>,
+    keys: Option<&str>,
 ) -> String {
     let mut stops = Vec::new();
     if let Some(timeout) = args.timeout {
@@ -561,6 +599,7 @@ fn start_message(
             .map(|(label, stop)| format!("{label:<5}  {stop}")),
     );
     lines.extend(heat_note.map(|note| format!("heat   {note}")));
+    lines.extend(keys.map(|keys| format!("keys   {keys}")));
     lines.join("\n")
 }
 
@@ -569,6 +608,7 @@ fn watch_block(
     block: &mut SleepBlock,
     mut lid: Option<Lid>,
     mut source: Source,
+    controls: &mut Controls,
 ) -> Result<Stop, Error> {
     let interval = if lid.is_some() {
         LID_INTERVAL
@@ -576,7 +616,7 @@ fn watch_block(
         CHECK_INTERVAL
     };
     let mut checked = Instant::now();
-    watch.until_stop(interval, || {
+    watch.until_stop(interval, controls, |controls| {
         if let Some(lid) = &mut lid {
             watch_lid(lid, Look::WhenDue)?;
             watch.display_seen(lid);
@@ -587,6 +627,7 @@ fn watch_block(
         checked = Instant::now();
         block.check().map_err(Error::check)?;
         let (status, stop) = watch.power(lid.as_mut())?;
+        controls.check_display()?;
         if stop.is_none() && status.source != source {
             source = status.source;
             let (tone, change) = power_change(
@@ -689,6 +730,7 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: false,
+            display: false,
         };
         let watch = Watch {
             // Blocking sleep on Linux needs `systemd-inhibit`, so it fails if this tries.
@@ -714,6 +756,7 @@ mod tests {
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(10),
             ignore_heat: false,
+            display: false,
         };
         let on = |source| PowerStatus {
             source,
@@ -727,7 +770,7 @@ mod tests {
         };
         let unplugged = args.unplugged;
         let stops = |unplugged, source, heat: HeatPlan| -> anyhow::Result<String> {
-            let message = start_message(&args, None, unplugged, on(source), &heat, None);
+            let message = start_message(&args, None, unplugged, on(source), &heat, None, None);
             let stops = message
                 .strip_prefix(&format!("{STARTED}\n"))
                 .ok_or_else(|| anyhow::anyhow!("{message:?} doesn't start with {STARTED:?}"))?;
@@ -780,6 +823,7 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: true,
+            display: false,
         };
         let status = PowerStatus {
             source: Source::Ac,
@@ -792,11 +836,12 @@ mod tests {
                 None,
                 status,
                 &HeatPlan::Ignored,
-                Some("23:40:03")
+                Some("23:40:03"),
+                Some("d keeps the display on")
             ),
             format!(
                 "{STARTED}\nstops  at 23:40:03, after 2h 30m\n       below 20% on battery\n\
-                 heat   ignored by --ignore-heat"
+                 heat   ignored by --ignore-heat\nkeys   d keeps the display on"
             )
         );
         Ok(())
@@ -868,6 +913,7 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: true,
+            display: false,
         };
         let stops = |start: Option<u8>| -> anyhow::Result<String> {
             let drain = Drain::new(percent(20)?);
@@ -886,6 +932,7 @@ mod tests {
                 None,
                 status,
                 &heat,
+                None,
                 None,
             ))
         };
@@ -922,6 +969,7 @@ mod tests {
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(5),
             ignore_heat: false,
+            display: false,
         };
         let change = |start, drain: Option<&Drain>| -> anyhow::Result<String> {
             let status = on_battery(start)?;

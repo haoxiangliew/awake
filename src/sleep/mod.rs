@@ -1,11 +1,12 @@
 //! Blocking system sleep. [`system`](crate::system) shows how macOS and Linux differ.
 
+pub(crate) mod display;
 pub(crate) mod linux;
 pub(crate) mod macos;
 
 use thiserror::Error;
 
-use self::linux::{InhibitError, Inhibitor, Pending};
+use self::linux::{InhibitError, Inhibitor, Lock, Pending};
 use self::macos::{Lid, PmsetError, SleepDisabled};
 use crate::system::Platform;
 use crate::system::display::DisplayError;
@@ -53,7 +54,7 @@ pub(crate) fn watch_lid(platform: Platform, has_lid: bool) -> Result<Option<Lid>
 pub(crate) fn block(platform: Platform) -> Result<Blocking, SleepError> {
     match platform {
         Platform::MacOs => Ok(Blocking::Blocked(SleepBlock::Pmset(SleepDisabled::new()?))),
-        Platform::Linux => Ok(Blocking::Pending(Inhibitor::start()?)),
+        Platform::Linux => Ok(Blocking::Pending(Inhibitor::start(Lock::Sleep)?)),
     }
 }
 

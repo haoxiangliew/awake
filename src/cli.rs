@@ -13,6 +13,8 @@ use crate::power::{InvalidPercent, Percent};
 /// Closing the terminal stops awake, even under nohup. To keep it running, start it in tmux or
 /// screen.
 ///
+/// Press d to keep the display on, and again to let it sleep.
+///
 /// On macOS, run awake with sudo. If awake is killed, a guard process re-enables sleep. If the
 /// guard is killed too, run sudo awake --restore.
 ///
@@ -79,6 +81,10 @@ struct Cli {
     #[arg(long)]
     ignore_heat: bool,
 
+    /// Keep the display on too, or fail. Press d while awake runs to switch.
+    #[arg(long)]
+    display: bool,
+
     /// Re-enable sleep after awake was killed. Only macOS needs it.
     #[arg(
         long,
@@ -88,7 +94,8 @@ struct Cli {
             "timeout",
             "unplugged",
             "hot",
-            "ignore_heat"
+            "ignore_heat",
+            "display"
         ]
     )]
     restore: bool,
@@ -113,6 +120,8 @@ pub(crate) struct Awake {
     /// Longer than zero.
     pub(crate) hot: Duration,
     pub(crate) ignore_heat: bool,
+    /// Whether the display stays on at the start.
+    pub(crate) display: bool,
 }
 
 /// The first of `args` is the program name. `--help` and `--version` are errors too.
@@ -132,6 +141,7 @@ where
         unplugged: cli.unplugged,
         hot: cli.hot,
         ignore_heat: cli.ignore_heat,
+        display: cli.display,
     }))
 }
 
@@ -194,6 +204,7 @@ mod tests {
             unplugged: Some(Duration::from_mins(30)),
             hot: Duration::from_mins(5),
             ignore_heat: false,
+            display: false,
         }))
     }
 
@@ -258,6 +269,7 @@ mod tests {
             unplugged: Some(Duration::from_hours(1)),
             hot: Duration::from_mins(5),
             ignore_heat: false,
+            display: false,
         });
         assert_eq!(parse_ok(&["--unplugged", "1h"])?, expected);
         assert_eq!(parse_ok(&["-u", "60m"])?, expected);
@@ -268,6 +280,7 @@ mod tests {
             unplugged: None,
             hot: Duration::from_mins(5),
             ignore_heat: false,
+            display: false,
         });
         assert_eq!(parse_ok(&["-u", "off"])?, off);
         Ok(())
@@ -314,6 +327,17 @@ mod tests {
         assert_eq!(awake.hot, Duration::from_mins(10));
         // Nothing would count the time if heat doesn't stop awake.
         let err = parse_err(&["--hot", "10m", "--ignore-heat"])?;
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        Ok(())
+    }
+
+    #[test]
+    fn keeping_the_display_on() -> anyhow::Result<()> {
+        let Run::Awake(awake) = parse_ok(&["--display"])? else {
+            anyhow::bail!("expected Run::Awake");
+        };
+        assert!(awake.display);
+        let err = parse_err(&["--restore", "--display"])?;
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         Ok(())
     }

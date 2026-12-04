@@ -8,6 +8,7 @@
 //! | Lid | `ioreg` | a lid switch in `/sys/class/input`, and logind's `LidClosed` through `busctl` |
 //! | External display | `system_profiler` | logind's `Docked` through `busctl` |
 //! | Sleep block | `pmset -a disablesleep 1` | logind inhibitor lock through `systemd-inhibit` |
+//! | Display on | `caffeinate -d` | logind idle lock through `systemd-inhibit` |
 //! | Needs root | yes | no, in an active local session |
 //! | Ends on SIGKILL | yes, a guard process re-enables sleep | yes, the lock ends with awake |
 //!
@@ -57,10 +58,16 @@ pub(crate) fn write_stalls(file: impl AsFd) -> bool {
     suspends(&file) || !writable(&file)
 }
 
+/// Whether awake is the foreground job of `terminal`. `None` if it isn't a terminal, or is gone.
+pub(crate) fn in_foreground(terminal: impl AsFd) -> Option<bool> {
+    let foreground = tcgetpgrp(&terminal).ok()?;
+    Some(foreground == getpgrp())
+}
+
 fn suspends(terminal: impl AsFd) -> bool {
     // An error means it isn't a terminal.
     tcgetattr(&terminal).is_ok_and(|modes| modes.local_modes.contains(LocalModes::TOSTOP))
-        && tcgetpgrp(&terminal).is_ok_and(|foreground| foreground != getpgrp())
+        && in_foreground(&terminal) == Some(false)
 }
 
 fn writable(file: impl AsFd) -> bool {
@@ -102,6 +109,12 @@ mod tests {
         assert!(write_stalls(&writer));
         reader.read_exact(&mut vec![0; written])?;
         assert!(!write_stalls(&writer));
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_has_no_foreground_job() -> anyhow::Result<()> {
+        assert_eq!(in_foreground(std::fs::File::open("/dev/null")?), None);
         Ok(())
     }
 }
